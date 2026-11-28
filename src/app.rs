@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PySet, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -48,6 +48,7 @@ struct PyLoop {
     loop_obj: Py<PyAny>,
     schedule: Py<PyAny>,
     ensure_future: Py<PyAny>,
+    pending_requests: Py<PySet>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -60,6 +61,7 @@ impl PyLoop {
         };
         let schedule = loop_obj.getattr("call_soon_threadsafe")?.unbind();
         let ensure_future = asyncio.getattr("ensure_future")?.unbind();
+        let pending_requests = PySet::empty(py)?.unbind();
         let locals = pyo3_async_runtimes::TaskLocals::new(loop_obj.clone());
         let loop_for_thread = loop_obj.clone().unbind();
 
@@ -83,6 +85,7 @@ impl PyLoop {
             loop_obj: loop_obj.unbind(),
             schedule,
             ensure_future,
+            pending_requests,
             thread: Mutex::new(Some(handle)),
         }))
     }
@@ -114,7 +117,7 @@ impl PyLoop {
         let start = completion.getattr(pyo3::intern!(py, "start"))?;
         let argument = inline.then(|| completion.clone().into_any().unbind());
         let awaitable = call_handler(py, route, request, argument)?;
-        self.schedule.bind(py).call1((start, awaitable, inline))?;
+        self.schedule.bind(py).call1((start, awaitable))?;
         Ok(receive)
     }
 
@@ -144,7 +147,7 @@ struct AsyncResponse {
 
 #[pymethods]
 impl AsyncResponse {
-    fn start(slf: &Bound<'_, Self>, awaitable: &Bound<'_, PyAny>, inline: bool) {
+    fn start(slf: &Bound<'_, Self>, awaitable: &Bound<'_, PyAny>) {
         let event_loop = slf.borrow().event_loop.upgrade();
         let Some(event_loop) = event_loop else {
             return;
@@ -155,10 +158,15 @@ impl AsyncResponse {
             .bind(py)
             .call1((awaitable,))
             .and_then(|task| {
-                if !inline {
-                    task.call_method1(pyo3::intern!(py, "add_done_callback"), (slf,))?;
+                // asyncio only keeps weak references to tasks. Keep the task
+                // alive through awaits even if Tokio has stopped receiving.
+                let pending = event_loop.pending_requests.bind(py);
+                pending.add(&task)?;
+                let registered = task.call_method1(pyo3::intern!(py, "add_done_callback"), (slf,));
+                if registered.is_err() {
+                    let _ = pending.discard(&task);
                 }
-                Ok(())
+                registered
             });
         if let Err(error) = result {
             if let Some(send) = slf.borrow_mut().send.take() {
@@ -168,6 +176,11 @@ impl AsyncResponse {
     }
 
     fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        if let Some(event_loop) = self.event_loop.upgrade() {
+            let _ = event_loop.pending_requests.bind(task.py()).discard(task);
+        }
+        // Application handlers already sent the response from the coroutine.
+        // Retrieving the task result also handles cancellation before it ran.
         self.send_result(task.call_method0(pyo3::intern!(task.py(), "result")));
     }
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import sys
 import threading
+import weakref
 from contextvars import ContextVar
 from uuid import UUID
 
@@ -591,6 +593,36 @@ def test_auto_falls_back_when_uvloop_is_missing(monkeypatch):
 
     with pytest.raises(ImproperlyConfigured, match="uvloop"):
         app.run(event_loop="uvloop")
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "uvloop"])
+def test_async_request_survives_gc_while_waiting(backend):
+    if backend == "uvloop":
+        pytest.importorskip("uvloop")
+
+    async def view():
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        pending = weakref.ref(future)
+
+        def wake_request():
+            # Reach the suspended request only through the weak reference.
+            gc.collect()
+            waiting = pending()
+            if waiting is not None:
+                waiting.set_result("resumed")
+
+        loop.call_soon(wake_request)
+        return JsonResponse({"state": await future})
+
+    app = Application(
+        urlpatterns=[path("gc/", view)],
+        settings_config={"EVENT_LOOP": backend, "REQUEST_TIMEOUT": 1},
+    )
+    with Client(app) as client:
+        response = client.get("/gc/")
+        assert response.status_code == 200
+        assert json.loads(response.content) == {"state": "resumed"}
 
 
 def test_body_limit(start_server):
