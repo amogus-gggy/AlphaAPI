@@ -94,21 +94,24 @@ impl PyLoop {
     fn dispatch_response(
         self: &Arc<Self>,
         py: Python<'_>,
-        awaitable: Py<PyAny>,
-        status: u16,
-    ) -> PyResult<oneshot::Receiver<PyResult<BuiltResponse>>> {
+        route: &RouteDef,
+        request: &RequestData,
+    ) -> Result<oneshot::Receiver<PyResult<BuiltResponse>>, CallError> {
         let (send, receive) = oneshot::channel();
         let completion = Bound::new(
             py,
             AsyncResponse {
                 send: Some(send),
-                status,
+                status: route.spec.status_code,
                 event_loop: Arc::downgrade(self),
                 runtime: Handle::current(),
             },
         )?;
+        let inline = route.spec.completes_async_response;
         let start = completion.getattr(pyo3::intern!(py, "start"))?;
-        self.schedule.bind(py).call1((start, awaitable))?;
+        let argument = inline.then(|| completion.clone().into_any().unbind());
+        let awaitable = call_handler(py, route, request, argument)?;
+        self.schedule.bind(py).call1((start, awaitable, inline))?;
         Ok(receive)
     }
 
@@ -138,7 +141,7 @@ struct AsyncResponse {
 
 #[pymethods]
 impl AsyncResponse {
-    fn start(slf: &Bound<'_, Self>, awaitable: &Bound<'_, PyAny>) {
+    fn start(slf: &Bound<'_, Self>, awaitable: &Bound<'_, PyAny>, inline: bool) {
         let event_loop = slf.borrow().event_loop.upgrade();
         let Some(event_loop) = event_loop else {
             return;
@@ -148,7 +151,12 @@ impl AsyncResponse {
             .ensure_future
             .bind(py)
             .call1((awaitable,))
-            .and_then(|task| task.call_method1(pyo3::intern!(py, "add_done_callback"), (slf,)));
+            .and_then(|task| {
+                if !inline {
+                    task.call_method1(pyo3::intern!(py, "add_done_callback"), (slf,))?;
+                }
+                Ok(())
+            });
         if let Err(error) = result {
             if let Some(send) = slf.borrow_mut().send.take() {
                 let _ = send.send(Err(error));
@@ -157,18 +165,31 @@ impl AsyncResponse {
     }
 
     fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        self.send_result(task.call_method0(pyo3::intern!(task.py(), "result")));
+    }
+
+    #[pyo3(signature = (value, error))]
+    fn finish(&mut self, value: Bound<'_, PyAny>, error: Option<Bound<'_, PyAny>>) {
+        let result = match error {
+            Some(error) => Err(PyErr::from_value(error)),
+            None => Ok(value),
+        };
+        self.send_result(result);
+    }
+}
+
+impl AsyncResponse {
+    fn send_result(&mut self, result: PyResult<Bound<'_, PyAny>>) {
         let Some(send) = self.send.take() else {
             return;
         };
-        // Always retrieve the result so asyncio sees exceptions as handled,
-        // including when the Rust receiver has timed out or disconnected.
-        let result = task.call_method0(pyo3::intern!(task.py(), "result"));
         if !send.is_closed() {
             let response = result.map(|value| {
+                let py = value.py();
                 let event_loop = self.event_loop.upgrade();
                 // Streaming responses can spawn a producer on the HTTP runtime.
                 let _runtime = self.runtime.enter();
-                serialize_result(task.py(), value.unbind(), self.status, event_loop.as_ref())
+                serialize_result(py, value.unbind(), self.status, event_loop.as_ref())
             });
             let _ = send.send(response);
         }
@@ -534,6 +555,7 @@ impl AppCore {
                         })
                         .collect(),
                     is_async: route.spec.is_async,
+                    completes_async_response: route.spec.completes_async_response,
                     status_code: route.spec.status_code,
                     needs_request: route.spec.needs_request,
                     has_body: route.spec.has_body,
@@ -1302,7 +1324,7 @@ fn call_sync_handler(
 ) -> Result<BuiltResponse, CallError> {
     let route = &state.routes[route_index];
     Python::attach(|py| {
-        let value = call_handler(py, route, request)?;
+        let value = call_handler(py, route, request, None)?;
         Ok(serialize_result(
             py,
             value,
@@ -1328,17 +1350,13 @@ async fn dispatch_async(
     };
 
     let route = &state.routes[route_index];
-    let response = match Python::attach(|py| {
-        let awaitable = call_handler(py, route, &request)?;
-        Ok(event_loop.dispatch_response(py, awaitable, route.spec.status_code)?)
-    }) {
+    let response = match Python::attach(|py| event_loop.dispatch_response(py, route, &request)) {
         Ok(future) => future,
         Err(CallError::Validation(failure)) => return validation_response(failure),
         Err(CallError::Python(error)) => return handle_python_error(&state, error, &request).await,
     };
 
-    // The asyncio completion callback already holds the GIL. Convert the
-    // response there so Tokio can write it without reattaching to Python.
+    // The asyncio thread converts the result before waking Tokio.
     match response.await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => handle_python_error(&state, error, &request).await,
@@ -1357,13 +1375,22 @@ fn call_handler(
     py: Python<'_>,
     route: &RouteDef,
     request: &RequestData,
+    completion: Option<Py<PyAny>>,
 ) -> Result<Py<PyAny>, CallError> {
     let spec = &route.spec;
     match spec.params.as_slice() {
-        [] => return Ok(route.handler.call0(py)?),
+        [] => {
+            return Ok(match completion {
+                Some(completion) => route.handler.call1(py, (completion,))?,
+                None => route.handler.call0(py)?,
+            });
+        }
         [param] if param.kind == ParamKind::Request && param.positional => {
             let request = Py::new(py, request.to_request())?;
-            return Ok(route.handler.call1(py, (request,))?);
+            return Ok(match completion {
+                Some(completion) => route.handler.call1(py, (completion, request))?,
+                None => route.handler.call1(py, (request,))?,
+            });
         }
         _ => {}
     }
@@ -1377,7 +1404,8 @@ fn call_handler(
         None
     };
 
-    let mut args: Vec<Py<PyAny>> = Vec::with_capacity(spec.params.len());
+    let mut args = Vec::with_capacity(spec.params.len() + usize::from(completion.is_some()));
+    args.extend(completion);
     let mut kwargs: Option<Bound<'_, PyDict>> = None;
     let mut body_parsed: Option<Bound<'_, PyAny>> = None;
 

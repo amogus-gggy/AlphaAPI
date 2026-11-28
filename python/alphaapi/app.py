@@ -10,6 +10,7 @@ import importlib
 import inspect
 import signal
 import threading
+from asyncio import CancelledError
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -369,27 +370,37 @@ class Application:
         if view_is_async or has_middleware:
             chain = self._ensure_middleware_chain() if has_middleware else None
 
-            async def async_handler(raw_request: Any = None, **kwargs: Any) -> Any:
+            async def async_handler(
+                completion: Any, raw_request: Any = None, /, **kwargs: Any
+            ) -> None:
                 try:
-                    path_kwargs, extra_kwargs = split_kwargs(kwargs)
-                    request = (
-                        build_request(raw_request, path_kwargs, extra_kwargs)
-                        if handler_needs_request
-                        else None
-                    )
-                    if has_middleware:
-                        assert request is not None and chain is not None
-                        request._alpha_handler = (  # type: ignore[attr-defined]
-                            lambda req: invoke(req, path_kwargs, extra_kwargs)
+                    try:
+                        path_kwargs, extra_kwargs = split_kwargs(kwargs)
+                        request = (
+                            build_request(raw_request, path_kwargs, extra_kwargs)
+                            if handler_needs_request
+                            else None
                         )
-                        response = chain(request)
-                    else:
-                        response = invoke(request, path_kwargs, extra_kwargs)
-                    if inspect.isawaitable(response):
-                        response = await response
-                except (Http404, PermissionDenied) as error:
-                    return _ensure_response(handle_error(error))
-                return _ensure_response(response)
+                        if has_middleware:
+                            assert request is not None and chain is not None
+                            request._alpha_handler = (  # type: ignore[attr-defined]
+                                lambda req: invoke(req, path_kwargs, extra_kwargs)
+                            )
+                            response = chain(request)
+                        else:
+                            response = invoke(request, path_kwargs, extra_kwargs)
+                        if inspect.isawaitable(response):
+                            response = await response
+                    except (Http404, PermissionDenied) as error:
+                        response = handle_error(error)
+                    response = _ensure_response(response)
+                except BaseException as error:
+                    completion.finish(None, error)
+                    if isinstance(error, (CancelledError, KeyboardInterrupt, SystemExit)):
+                        raise
+                else:
+                    # Finish in this task's current loop turn.
+                    completion.finish(response, None)
 
             async_handler.__alphaapi_async__ = True  # type: ignore[attr-defined]
             return async_handler, True, view
@@ -481,6 +492,7 @@ class Application:
         return {
             "params": params,
             "is_async": is_async,
+            "completes_async_response": is_async,
             "status_code": 200,
         }
 

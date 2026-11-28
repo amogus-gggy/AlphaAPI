@@ -525,6 +525,23 @@ def test_single_worker_keeps_request_contexts_isolated(start_server):
     assert json.loads(server.request("GET", "/read/")[2]) == {"context": "unset"}
 
 
+def test_cancelled_async_view_reaches_exception_handler(start_server):
+    async def cancel():
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError("cancelled view")
+
+    app = Application(urlpatterns=[path("cancel/", cancel)])
+
+    @app.exception_handler(asyncio.CancelledError)
+    async def handle_cancelled(request, error):
+        return JsonResponse({"detail": str(error)}, status=409)
+
+    server = start_server(app, workers=1)
+    status, _, body = server.request("GET", "/cancel/")
+    assert status == 409
+    assert json.loads(body) == {"detail": "cancelled view"}
+
+
 def test_body_limit(start_server):
     clear_patterns()
     app = Application(
