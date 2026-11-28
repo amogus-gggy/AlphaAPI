@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import signal
+import sys
 import threading
 from asyncio import CancelledError
 from collections.abc import Iterable
@@ -39,6 +40,27 @@ from .urls import (
 from .views import View
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE")
+
+
+def _event_loop_factory(backend: str) -> Callable[[], Any] | None:
+    if backend == "asyncio":
+        return None
+    if backend not in ("auto", "uvloop"):
+        raise ImproperlyConfigured("EVENT_LOOP must be asyncio, auto, or uvloop")
+    if sys.platform == "win32" or sys.implementation.name != "cpython":
+        if backend == "auto":
+            return None
+        raise ImproperlyConfigured("uvloop requires CPython on a supported Unix platform")
+    try:
+        uvloop = importlib.import_module("uvloop")
+    except ModuleNotFoundError as error:
+        if error.name != "uvloop":
+            raise
+        if backend == "auto":
+            return None
+        raise ImproperlyConfigured("Install alphaapi[uvloop] to use the uvloop backend") from error
+    factory: Callable[[], Any] = uvloop.new_event_loop
+    return factory
 
 
 def import_string(path: str) -> Any:
@@ -551,6 +573,7 @@ class Application:
         workers: int | None = None,
         max_body_size: int | None = None,
         access_log: bool | None = None,
+        event_loop: str | None = None,
     ) -> None:
         """Start the Rust server and block until shutdown."""
         self._ensure_registered()
@@ -607,7 +630,8 @@ class Application:
             except BaseException as error:  # re-raised on the calling thread
                 failure.append(error)
 
-        self._core.start_event_loop()
+        factory = _event_loop_factory(self.settings.EVENT_LOOP if event_loop is None else event_loop)
+        self._core.start_event_loop(factory)
         previous_handler: Any = None
         handler_installed = False
         try:

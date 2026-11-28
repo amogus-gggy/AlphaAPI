@@ -63,7 +63,8 @@ DEFAULTS: dict[str, Any] = {
     "SECURE_HSTS_INCLUDE_SUBDOMAINS": False,
     "SECURE_REFERRER_POLICY": "same-origin",
     "X_FRAME_OPTIONS": "DENY",
-    # Runtime limits
+    # Runtime
+    "EVENT_LOOP": "asyncio",
     "REQUEST_TIMEOUT": None,
     "MAX_CONCURRENT_REQUESTS": None,
     "OFFLOAD_SYNC_VIEWS": False,

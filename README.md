@@ -517,6 +517,19 @@ alphaapi check project.app:app
 (such as an empty `ALLOWED_HOSTS`) and exits non-zero on errors. `manage.py`
 style entry points are just thin wrappers around `alphaapi.cli`.
 
+### Python event loop
+
+On supported Unix platforms with CPython, install the uvloop extra and select it:
+
+```bash
+pip install 'alphaapi[uvloop]'
+alphaapi runserver project.app:app --loop uvloop
+```
+
+Use `EVENT_LOOP = "uvloop"` in your settings, or pass `event_loop="uvloop"`
+to `app.run()`. The `auto` option selects uvloop when available and uses the
+default asyncio event loop policy otherwise. The default option is `asyncio`.
+
 ## Benchmarks
 
 See [`benchmarks/`](benchmarks/) for a comparison against FastAPI. The bundled

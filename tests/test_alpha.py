@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from contextvars import ContextVar
 from uuid import UUID
@@ -9,6 +10,7 @@ from uuid import UUID
 import pytest
 from alphaapi import (
     Application,
+    Client,
     Http404,
     HTTPException,
     HttpResponse,
@@ -16,12 +18,13 @@ from alphaapi import (
     JsonResponse,
     MiddlewareMixin,
     PermissionDenied,
+    StreamingHttpResponse,
     View,
     include,
     path,
     reverse,
 )
-from alphaapi.urls import clear_patterns
+from alphaapi.urls import ImproperlyConfigured, clear_patterns
 
 
 class Boom(Exception):
@@ -540,6 +543,54 @@ def test_cancelled_async_view_reaches_exception_handler(start_server):
     status, _, body = server.request("GET", "/cancel/")
     assert status == 409
     assert json.loads(body) == {"detail": "cancelled view"}
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "auto", "uvloop"])
+def test_event_loop_backend_is_shared_with_hooks_and_streaming(backend):
+    if backend != "asyncio":
+        uvloop = pytest.importorskip("uvloop")
+    loops = []
+
+    async def stream():
+        loops.append(asyncio.get_running_loop())
+        await asyncio.sleep(0)
+        yield b"ok"
+
+    async def view():
+        loops.append(asyncio.get_running_loop())
+        return StreamingHttpResponse(stream())
+
+    app = Application(urlpatterns=[path("stream/", view)], settings_config={"EVENT_LOOP": backend})
+
+    @app.on_startup
+    async def startup():
+        loops.append(asyncio.get_running_loop())
+
+    @app.on_shutdown
+    async def shutdown():
+        loops.append(asyncio.get_running_loop())
+
+    with Client(app) as client:
+        assert client.get("/stream/").content == b"ok"
+
+    assert len(loops) == 4
+    assert all(loop is loops[0] for loop in loops)
+    if backend != "asyncio":
+        assert isinstance(loops[0], uvloop.Loop)
+
+
+def test_auto_falls_back_when_uvloop_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "uvloop", None)
+
+    async def view():
+        return JsonResponse({"loop": isinstance(asyncio.get_running_loop(), asyncio.BaseEventLoop)})
+
+    app = Application(urlpatterns=[path("loop/", view)], settings_config={"EVENT_LOOP": "auto"})
+    with Client(app) as client:
+        assert json.loads(client.get("/loop/").content) == {"loop": True}
+
+    with pytest.raises(ImproperlyConfigured, match="uvloop"):
+        app.run(event_loop="uvloop")
 
 
 def test_body_limit(start_server):

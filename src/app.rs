@@ -52,9 +52,12 @@ struct PyLoop {
 }
 
 impl PyLoop {
-    fn start(py: Python<'_>) -> PyResult<Arc<Self>> {
+    fn start(py: Python<'_>, factory: Option<&Bound<'_, PyAny>>) -> PyResult<Arc<Self>> {
         let asyncio = py.import("asyncio")?;
-        let loop_obj = asyncio.call_method0("new_event_loop")?;
+        let loop_obj = match factory {
+            Some(factory) => factory.call0()?,
+            None => asyncio.call_method0("new_event_loop")?,
+        };
         let schedule = loop_obj.getattr("call_soon_threadsafe")?.unbind();
         let ensure_future = asyncio.getattr("ensure_future")?.unbind();
         let locals = pyo3_async_runtimes::TaskLocals::new(loop_obj.clone());
@@ -407,10 +410,11 @@ impl AppCore {
         self.running.load(Ordering::SeqCst)
     }
 
-    fn start_event_loop(&self, py: Python<'_>) -> PyResult<()> {
+    #[pyo3(signature = (factory = None))]
+    fn start_event_loop(&self, py: Python<'_>, factory: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let mut slot = self.event_loop.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(PyLoop::start(py)?);
+            *slot = Some(PyLoop::start(py, factory)?);
         }
         Ok(())
     }
@@ -527,7 +531,7 @@ impl AppCore {
         let existing_loop = self.event_loop.lock().unwrap().clone();
         let (event_loop, owns_event_loop) = match existing_loop {
             Some(event_loop) => (event_loop, false),
-            None => (PyLoop::start(py)?, true),
+            None => (PyLoop::start(py, None)?, true),
         };
 
         // Clone Python references while the GIL is held.

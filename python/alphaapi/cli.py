@@ -65,6 +65,8 @@ def _command(args: argparse.Namespace) -> list[str]:
         command += ["--workers", str(args.workers)]
     if args.access_log:
         command.append("--access-log")
+    if args.loop is not None:
+        command += ["--loop", args.loop]
     if args.settings:
         command += ["--settings", args.settings]
     return command
@@ -108,6 +110,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--loop", choices=("asyncio", "auto", "uvloop"), help="Python event loop backend")
     # ``None`` means "use the settings module value" rather than overriding it
     # with argparse's default.
     parser.add_argument("--max-body-size", type=int, default=None)
@@ -245,6 +248,7 @@ def main(argv: list[str] | None = None) -> None:
             _run_with_reload(args)
             return
         app = load_app(args.app)
+        loop_override = {"event_loop": args.loop} if args.loop is not None else {}
         try:
             app.run(
                 host=args.host,
@@ -252,6 +256,7 @@ def main(argv: list[str] | None = None) -> None:
                 workers=args.workers,
                 max_body_size=args.max_body_size,
                 access_log=args.access_log,
+                **loop_override,
             )
         except KeyboardInterrupt:
             pass

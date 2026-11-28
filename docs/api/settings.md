@@ -72,6 +72,7 @@ See [Security](security.md) for host validation, CORS, CSRF, and signed cookies.
 
 | Setting | Default |
 | --- | --- |
+| `EVENT_LOOP` | `"asyncio"` |
 | `REQUEST_TIMEOUT` | `None` |
 | `MAX_CONCURRENT_REQUESTS` | `None` |
 | `OFFLOAD_SYNC_VIEWS` | `False` |
@@ -80,6 +81,14 @@ See [Security](security.md) for host validation, CORS, CSRF, and signed cookies.
 requests: excess requests are rejected immediately with `503 Service
 Unavailable` (admission control, not queueing). `OFFLOAD_SYNC_VIEWS` moves
 blocking sync views off the Tokio worker threads.
+
+`EVENT_LOOP` accepts `"asyncio"`, `"uvloop"`, and `"auto"`. Install
+`alphaapi[uvloop]` to use uvloop on supported Unix platforms with CPython.
+`"auto"` falls back to the asyncio event loop policy when uvloop is absent
+or the platform is unsupported. The backend is selected per application
+and is shared by async views, streaming, and lifecycle hooks.
+Use `--loop` with `runserver` or `event_loop` in `Application.run()` to override
+the setting.
 
 ### HTTP/2
 
