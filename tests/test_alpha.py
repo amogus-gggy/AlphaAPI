@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextvars import ContextVar
 from uuid import UUID
 
 import pytest
@@ -485,7 +486,8 @@ def test_404_and_405(client):
     assert json.loads(body) == {"detail": "Not Found"}
 
 
-def test_lifecycle_hooks(start_server):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_lifecycle_hooks(start_server, workers):
     started = threading.Event()
     stopped = threading.Event()
     clear_patterns()
@@ -499,11 +501,28 @@ def test_lifecycle_hooks(start_server):
     def shutdown():
         stopped.set()
 
-    server = start_server(app)
+    server = start_server(app, workers=workers)
     assert started.wait(5)
     assert not stopped.is_set()
+    assert server.request("GET", "/")[0] == 200
     server.stop()
     assert stopped.wait(5)
+
+
+def test_single_worker_keeps_request_contexts_isolated(start_server):
+    context = ContextVar("request_value", default="unset")
+
+    def set_context():
+        context.set("sync view")
+        return JsonResponse({"context": context.get()})
+
+    async def read_context():
+        return JsonResponse({"context": context.get()})
+
+    app = Application(urlpatterns=[path("set/", set_context), path("read/", read_context)])
+    server = start_server(app, workers=1)
+    assert json.loads(server.request("GET", "/set/")[2]) == {"context": "sync view"}
+    assert json.loads(server.request("GET", "/read/")[2]) == {"context": "unset"}
 
 
 def test_body_limit(start_server):

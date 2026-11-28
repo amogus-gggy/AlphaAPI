@@ -16,9 +16,12 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-fn read_response(reader: &mut BufReader<TcpStream>) -> Result<usize, ()> {
+fn read_response(reader: &mut BufReader<TcpStream>) -> Result<bool, ()> {
     let mut content_length = 0usize;
     let mut line = String::with_capacity(128);
+    reader.read_line(&mut line).map_err(|_| ())?;
+    let status = line.split_ascii_whitespace().nth(1).ok_or(())?;
+    let ok = status.parse::<u16>().map_err(|_| ())? == 200;
     loop {
         line.clear();
         let read = reader.read_line(&mut line).map_err(|_| ())?;
@@ -46,13 +49,12 @@ fn read_response(reader: &mut BufReader<TcpStream>) -> Result<usize, ()> {
         }
         remaining -= read;
     }
-    Ok(content_length)
+    Ok(ok)
 }
 
 fn worker(port: u16, path: &str, count: usize, barrier: &Barrier, errors: &AtomicUsize) {
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
-    );
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
 
     let stream = match TcpStream::connect(("127.0.0.1", port)) {
         Ok(stream) => stream,
@@ -68,14 +70,20 @@ fn worker(port: u16, path: &str, count: usize, barrier: &Barrier, errors: &Atomi
 
     barrier.wait();
 
-    for _ in 0..count {
-        if writer.write_all(request.as_bytes()).is_err() {
-            errors.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if read_response(&mut reader).is_err() {
-            errors.fetch_add(1, Ordering::Relaxed);
-            return;
+    for index in 0..count {
+        match writer
+            .write_all(request.as_bytes())
+            .map_err(|_| ())
+            .and_then(|_| read_response(&mut reader))
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(()) => {
+                errors.fetch_add(count - index, Ordering::Relaxed);
+                return;
+            }
         }
     }
 }
@@ -91,19 +99,25 @@ fn main() {
     let path = &args[3];
     let requests: usize = args[4].parse().unwrap();
     let concurrency: usize = args[5].parse().unwrap();
-    let per_thread = (requests / concurrency).max(1);
-    let total = per_thread * concurrency;
+    let concurrency = concurrency.min(requests);
+    if concurrency == 0 {
+        eprintln!("requests and concurrency must be positive");
+        std::process::exit(2);
+    }
+    let per_thread = requests / concurrency;
+    let remainder = requests % concurrency;
 
     let barrier = Arc::new(Barrier::new(concurrency + 1));
     let errors = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
+    for index in 0..concurrency {
+        let count = per_thread + usize::from(index < remainder);
         let barrier = barrier.clone();
         let errors = errors.clone();
         let path = path.clone();
         handles.push(thread::spawn(move || {
-            worker(port, &path, per_thread, &barrier, &errors);
+            worker(port, &path, count, &barrier, &errors);
         }));
     }
 
@@ -113,12 +127,13 @@ fn main() {
         handle.join().unwrap();
     }
     let elapsed = started.elapsed().as_secs_f64();
+    let errors = errors.load(Ordering::Relaxed);
 
     println!(
-        "{:.0} req/s  {:.3}s  {} requests  {} errors",
-        total as f64 / elapsed,
+        "{:.0} req/s  {:.6}s  {} requests  {} errors",
+        (requests - errors) as f64 / elapsed,
         elapsed,
-        total,
-        errors.load(Ordering::Relaxed)
+        requests,
+        errors
     );
 }

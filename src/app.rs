@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use crate::request::Request;
 use crate::response::Response;
@@ -45,6 +46,8 @@ const GATEWAY_TIMEOUT_BODY: &[u8] = b"{\"detail\":\"Gateway Timeout\"}";
 struct PyLoop {
     locals: pyo3_async_runtimes::TaskLocals,
     loop_obj: Py<PyAny>,
+    schedule: Py<PyAny>,
+    ensure_future: Py<PyAny>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -52,6 +55,8 @@ impl PyLoop {
     fn start(py: Python<'_>) -> PyResult<Arc<Self>> {
         let asyncio = py.import("asyncio")?;
         let loop_obj = asyncio.call_method0("new_event_loop")?;
+        let schedule = loop_obj.getattr("call_soon_threadsafe")?.unbind();
+        let ensure_future = asyncio.getattr("ensure_future")?.unbind();
         let locals = pyo3_async_runtimes::TaskLocals::new(loop_obj.clone());
         let loop_for_thread = loop_obj.clone().unbind();
 
@@ -73,6 +78,8 @@ impl PyLoop {
         Ok(Arc::new(Self {
             locals,
             loop_obj: loop_obj.unbind(),
+            schedule,
+            ensure_future,
             thread: Mutex::new(Some(handle)),
         }))
     }
@@ -82,6 +89,27 @@ impl PyLoop {
         awaitable: Bound<'py, PyAny>,
     ) -> PyResult<impl std::future::Future<Output = PyResult<Py<PyAny>>> + Send> {
         pyo3_async_runtimes::into_future_with_locals(&self.locals, awaitable)
+    }
+
+    fn dispatch_response(
+        self: &Arc<Self>,
+        py: Python<'_>,
+        awaitable: Py<PyAny>,
+        status: u16,
+    ) -> PyResult<oneshot::Receiver<PyResult<BuiltResponse>>> {
+        let (send, receive) = oneshot::channel();
+        let completion = Bound::new(
+            py,
+            AsyncResponse {
+                send: Some(send),
+                status,
+                event_loop: Arc::downgrade(self),
+                runtime: Handle::current(),
+            },
+        )?;
+        let start = completion.getattr(pyo3::intern!(py, "start"))?;
+        self.schedule.bind(py).call1((start, awaitable))?;
+        Ok(receive)
     }
 
     fn stop(&self) {
@@ -96,6 +124,53 @@ impl PyLoop {
     fn join(&self) {
         if let Some(handle) = self.thread.lock().unwrap().take() {
             let _ = handle.join();
+        }
+    }
+}
+
+#[pyclass]
+struct AsyncResponse {
+    send: Option<oneshot::Sender<PyResult<BuiltResponse>>>,
+    status: u16,
+    event_loop: Weak<PyLoop>,
+    runtime: Handle,
+}
+
+#[pymethods]
+impl AsyncResponse {
+    fn start(slf: &Bound<'_, Self>, awaitable: &Bound<'_, PyAny>) {
+        let event_loop = slf.borrow().event_loop.upgrade();
+        let Some(event_loop) = event_loop else {
+            return;
+        };
+        let py = slf.py();
+        let result = event_loop
+            .ensure_future
+            .bind(py)
+            .call1((awaitable,))
+            .and_then(|task| task.call_method1(pyo3::intern!(py, "add_done_callback"), (slf,)));
+        if let Err(error) = result {
+            if let Some(send) = slf.borrow_mut().send.take() {
+                let _ = send.send(Err(error));
+            }
+        }
+    }
+
+    fn __call__(&mut self, task: &Bound<'_, PyAny>) {
+        let Some(send) = self.send.take() else {
+            return;
+        };
+        // Always retrieve the result so asyncio sees exceptions as handled,
+        // including when the Rust receiver has timed out or disconnected.
+        let result = task.call_method0(pyo3::intern!(task.py(), "result"));
+        if !send.is_closed() {
+            let response = result.map(|value| {
+                let event_loop = self.event_loop.upgrade();
+                // Streaming responses can spawn a producer on the HTTP runtime.
+                let _runtime = self.runtime.enter();
+                serialize_result(task.py(), value.unbind(), self.status, event_loop.as_ref())
+            });
+            let _ = send.send(response);
         }
     }
 }
@@ -506,17 +581,34 @@ impl AppCore {
                 .max(1)
         });
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(worker_threads.max(1))
+        let mut runtime = if worker_threads <= 1 {
+            // Keep accept and connection I/O on the same worker.
+            tokio::runtime::Builder::new_current_thread()
+        } else {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(worker_threads);
+            builder
+        };
+        let runtime = runtime
             .enable_all()
             .build()
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
         let shutdown = self.shutdown.clone();
         let address = format!("{host}:{port}");
-        let serve_state = state.clone();
-        let server_result =
-            py.detach(move || runtime.block_on(serve(serve_state, shutdown, address)));
+        let run_server = move || runtime.block_on(serve(state, shutdown, address));
+        let server_result = py.detach(|| {
+            if worker_threads > 1 {
+                return run_server();
+            }
+            // Use a native thread so sync views cannot share the calling
+            // Python thread's context or leave context variables set on it.
+            std::thread::Builder::new()
+                .name("alphaapi-http".to_string())
+                .spawn(run_server)?
+                .join()
+                .map_err(|_| std::io::Error::other("HTTP worker panicked"))?
+        });
 
         if owns_event_loop {
             event_loop.stop();
@@ -701,37 +793,34 @@ async fn handle_request(
     state: Arc<ServerState>,
     client: IpAddr,
 ) -> HyperResponse<ResponseBody> {
-    let started = Instant::now();
-    let method = request.method().clone();
-    let path = request.uri().path().to_string();
-    let log_path = state.access_log.then(|| path.clone());
+    let is_head = request.method() == Method::HEAD;
+    let log = state.access_log.then(|| {
+        (
+            Instant::now(),
+            request.method().clone(),
+            request.uri().path().to_owned(),
+        )
+    });
 
     // All response paths (including host rejection, 404/405/OPTIONS and
     // timeouts handled by the caller) go through ``apply_security_headers``.
     let mut built = route_request(request, state.clone(), client).await;
     apply_security_headers(&mut built, &state.config);
     let status = built.status;
-    let is_head = method == Method::HEAD;
     let response = built.into_hyper(is_head);
 
-    if state.access_log {
+    if let Some((started, method, path)) = log {
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if state.config.access_log_json {
             eprintln!(
                 "{{\"method\":\"{}\",\"path\":\"{}\",\"status\":{},\"duration_ms\":{:.2}}}",
                 method,
-                escape_log(log_path.as_deref().unwrap_or("")),
+                escape_log(&path),
                 status.as_u16(),
                 elapsed
             );
         } else {
-            eprintln!(
-                "{} {} {} {:.2}ms",
-                method,
-                log_path.as_deref().unwrap_or(""),
-                status.as_u16(),
-                elapsed
-            );
+            eprintln!("{} {} {} {:.2}ms", method, path, status.as_u16(), elapsed);
         }
     }
     response
@@ -854,7 +943,7 @@ async fn route_request(
     };
 
     let request_data = RequestData {
-        method: method.clone(),
+        method,
         path: path_string,
         query_string,
         client: full_request.then(|| client.to_string()),
@@ -1170,13 +1259,8 @@ async fn dispatch(
     if state.config.offload_sync_views {
         let task_state = state.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            let result =
-                Python::attach(|py| call_handler(py, &task_state.routes[route_index], &request));
-            match result {
-                Ok(value) => Ok(Python::attach(|py| {
-                    let status = task_state.routes[route_index].spec.status_code;
-                    serialize_result(py, value, status, task_state.event_loop.as_ref())
-                })),
+            match call_sync_handler(&task_state, route_index, &request) {
+                Ok(response) => Ok(response),
                 Err(CallError::Validation(failure)) => Ok(validation_response(failure)),
                 Err(CallError::Python(error)) => Err((error, request)),
             }
@@ -1204,15 +1288,28 @@ async fn dispatch_sync(
     route_index: usize,
     request: &RequestData,
 ) -> BuiltResponse {
-    let status = state.routes[route_index].spec.status_code;
-    let result = Python::attach(|py| call_handler(py, &state.routes[route_index], request));
-    match result {
-        Ok(value) => {
-            Python::attach(|py| serialize_result(py, value, status, state.event_loop.as_ref()))
-        }
+    match call_sync_handler(state, route_index, request) {
+        Ok(response) => response,
         Err(CallError::Validation(failure)) => validation_response(failure),
         Err(CallError::Python(error)) => handle_python_error(state, error, request).await,
     }
+}
+
+fn call_sync_handler(
+    state: &ServerState,
+    route_index: usize,
+    request: &RequestData,
+) -> Result<BuiltResponse, CallError> {
+    let route = &state.routes[route_index];
+    Python::attach(|py| {
+        let value = call_handler(py, route, request)?;
+        Ok(serialize_result(
+            py,
+            value,
+            route.spec.status_code,
+            state.event_loop.as_ref(),
+        ))
+    })
 }
 
 async fn dispatch_async(
@@ -1220,18 +1317,8 @@ async fn dispatch_async(
     route_index: usize,
     request: RequestData,
 ) -> BuiltResponse {
-    // Calling an `async def` handler only creates a coroutine, so it is cheap
-    // enough to do inline instead of paying for a blocking-pool round-trip.
-    let awaitable = match Python::attach(|py| {
-        call_handler(py, &state.routes[route_index], &request)
-    }) {
-        Ok(awaitable) => awaitable,
-        Err(CallError::Validation(failure)) => return validation_response(failure),
-        Err(CallError::Python(error)) => return handle_python_error(&state, error, &request).await,
-    };
-
     let event_loop = match &state.event_loop {
-        Some(event_loop) => event_loop.clone(),
+        Some(event_loop) => event_loop,
         None => {
             return BuiltResponse::static_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1240,17 +1327,29 @@ async fn dispatch_async(
         }
     };
 
-    let future = match Python::attach(|py| event_loop.future(awaitable.bind(py).clone())) {
+    let route = &state.routes[route_index];
+    let response = match Python::attach(|py| {
+        let awaitable = call_handler(py, route, &request)?;
+        Ok(event_loop.dispatch_response(py, awaitable, route.spec.status_code)?)
+    }) {
         Ok(future) => future,
-        Err(error) => return handle_python_error(&state, error, &request).await,
+        Err(CallError::Validation(failure)) => return validation_response(failure),
+        Err(CallError::Python(error)) => return handle_python_error(&state, error, &request).await,
     };
 
-    match future.await {
-        Ok(value) => Python::attach(|py| {
-            let status = state.routes[route_index].spec.status_code;
-            serialize_result(py, value, status, state.event_loop.as_ref())
-        }),
-        Err(error) => handle_python_error(&state, error, &request).await,
+    // The asyncio completion callback already holds the GIL. Convert the
+    // response there so Tokio can write it without reattaching to Python.
+    match response.await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => handle_python_error(&state, error, &request).await,
+        Err(_) => {
+            handle_python_error(
+                &state,
+                PyRuntimeError::new_err("async response task did not complete"),
+                &request,
+            )
+            .await
+        }
     }
 }
 
@@ -1260,6 +1359,14 @@ fn call_handler(
     request: &RequestData,
 ) -> Result<Py<PyAny>, CallError> {
     let spec = &route.spec;
+    match spec.params.as_slice() {
+        [] => return Ok(route.handler.call0(py)?),
+        [param] if param.kind == ParamKind::Request && param.positional => {
+            let request = Py::new(py, request.to_request())?;
+            return Ok(route.handler.call1(py, (request,))?);
+        }
+        _ => {}
+    }
     let request_object = if spec.needs_request {
         Some(
             Py::new(py, request.to_request())
@@ -1659,7 +1766,7 @@ fn serialize_result(
 ) -> BuiltResponse {
     let value = value.bind(py);
 
-    if let Ok(stream) = value.getattr("__alphaapi_stream__") {
+    if let Ok(stream) = value.getattr(pyo3::intern!(py, "__alphaapi_stream__")) {
         if !stream.is_none() {
             let response = Response::from_instance(value);
             let (status, headers, media_type) = match response {

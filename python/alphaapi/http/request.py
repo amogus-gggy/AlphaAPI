@@ -85,8 +85,9 @@ class HttpRequest:
     def __init__(self, raw: _RawRequest) -> None:
         self._raw = raw
         self.method = raw.method
-        self.path = raw.path
-        self.path_info = raw.path
+        path = raw.path
+        self.path = path
+        self.path_info = path
         self.query_string = raw.query_string
         self.client = raw.client
         self.headers = raw.headers

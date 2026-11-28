@@ -307,6 +307,8 @@ class Application:
         def split_kwargs(
             values: dict[str, Any]
         ) -> tuple[dict[str, Any], dict[str, Any]]:
+            if not converters:
+                return {}, values
             path_values: dict[str, Any] = {}
             extra_values: dict[str, Any] = {}
             for name, value in values.items():
@@ -327,10 +329,15 @@ class Application:
             path_kwargs: dict[str, Any],
             extra_kwargs: dict[str, Any],
         ) -> Any:
-            values = {**pattern.kwargs, **path_kwargs, **extra_kwargs}
+            if pattern.kwargs:
+                values = {**pattern.kwargs, **path_kwargs, **extra_kwargs}
+            elif path_kwargs:
+                values = {**path_kwargs, **extra_kwargs}
+            else:
+                values = extra_kwargs
             if view_wants_request:
-                return view(request, **values)
-            return view(**values)
+                return view(request, **values) if values else view(request)
+            return view(**values) if values else view()
 
         def build_request(
             raw_request: Any,
