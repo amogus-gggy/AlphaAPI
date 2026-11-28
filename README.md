@@ -517,6 +517,19 @@ alphaapi check project.app:app
 (such as an empty `ALLOWED_HOSTS`) and exits non-zero on errors. `manage.py`
 style entry points are just thin wrappers around `alphaapi.cli`.
 
+### Python event loop
+
+On supported Unix platforms with CPython, install the uvloop extra and select it:
+
+```bash
+pip install 'alphaapi[uvloop]'
+alphaapi runserver project.app:app --loop uvloop
+```
+
+Use `EVENT_LOOP = "uvloop"` in your settings, or pass `event_loop="uvloop"`
+to `app.run()`. The `auto` option selects uvloop when available and uses the
+default asyncio event loop policy otherwise. The default option is `asyncio`.
+
 ## Benchmarks
 
 See [`benchmarks/`](benchmarks/) for a comparison against FastAPI. The bundled
@@ -527,6 +540,10 @@ the results are not capped by a GIL-bound Python client:
 pip install -e '.[bench]'
 python benchmarks/bench.py --fastapi
 ```
+
+Set `WORKERS=1` to measure a single Tokio worker. Use `--path /json`,
+`--path /async-json`, or `--path /cached-json` to measure a fresh synchronous
+response, a fresh asynchronous response, or a reused response, respectively.
 
 Output on a 2-core Celeron N3350 (5,000 requests, concurrency 16, `/json`):
 
@@ -602,9 +619,10 @@ serialization for dict/list values also happens in Rust.
   full request object are only built when a route needs them.
 - **Rust path matching.** `matchit` handles routing; Django path converters are
   translated to the Rust router's syntax once at startup.
-- **Short path to Python.** Sync views without middleware run inline on the
-  Tokio worker via a direct GIL attach. Async views and middleware run on a
-  dedicated asyncio loop.
+- **Short path to Python.** Sync views without middleware run inline and
+  serialize the response in the same GIL attachment. With one worker, Tokio
+  accepts connections and handles their I/O on the same thread. Async views
+  and middleware run on a dedicated asyncio loop.
 - **GIL-aware worker count.** Tokio workers default to half the available cores
   (minimum one); raise `workers=` if sync views block on I/O.
 

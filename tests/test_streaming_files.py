@@ -35,14 +35,14 @@ def _build(tmp_path: Path) -> Application:
 
         return StreamingHttpResponse(chunks(), content_type="text/plain")
 
-    def async_stream(request):
+    async def async_stream(request):
         async def chunks():
             yield b"alpha"
             yield "beta"
 
         return StreamingHttpResponse(chunks(), content_type="text/plain")
 
-    def factory_stream(request):
+    async def factory_stream(request):
         return StreamingHttpResponse(
             lambda: iter([b"a", b"b"]), content_type="text/plain"
         )

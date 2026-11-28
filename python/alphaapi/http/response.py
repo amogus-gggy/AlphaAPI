@@ -88,6 +88,7 @@ class HttpResponse(Response):
     """An HTTP response with HTML as the default content type."""
 
     status_code_default = 200
+    __alphaapi_stream__: Iterable[Any] | AsyncIterable[Any] | None = None
 
     def __new__(cls, *args: Any, **kwargs: Any) -> HttpResponse:
         # The Rust base type has its own ``__new__`` with a narrower signature;
@@ -131,9 +132,11 @@ class HttpResponse(Response):
     @headers.setter
     def headers(self, value: Any) -> None:
         self.clear_headers()
-        view = self.headers
-        for key, item in _coerce_header_items(value or {}):
-            view.add(key, item)
+        # Leave the Headers view lazy. Caching it here would create a
+        # reference cycle between the response and its view.
+        if value:
+            for key, item in _coerce_header_items(value):
+                self.add_header(key, item)
 
     # -- Django-compatible conveniences -------------------------------------
 

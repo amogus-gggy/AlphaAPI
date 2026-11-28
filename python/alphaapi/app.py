@@ -9,7 +9,9 @@ from __future__ import annotations
 import importlib
 import inspect
 import signal
+import sys
 import threading
+from asyncio import CancelledError
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -38,6 +40,27 @@ from .urls import (
 from .views import View
 
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE")
+
+
+def _event_loop_factory(backend: str) -> Callable[[], Any] | None:
+    if backend == "asyncio":
+        return None
+    if backend not in ("auto", "uvloop"):
+        raise ImproperlyConfigured("EVENT_LOOP must be asyncio, auto, or uvloop")
+    if sys.platform == "win32" or sys.implementation.name != "cpython":
+        if backend == "auto":
+            return None
+        raise ImproperlyConfigured("uvloop requires CPython on a supported Unix platform")
+    try:
+        uvloop = importlib.import_module("uvloop")
+    except ModuleNotFoundError as error:
+        if error.name != "uvloop":
+            raise
+        if backend == "auto":
+            return None
+        raise ImproperlyConfigured("Install alphaapi[uvloop] to use the uvloop backend") from error
+    factory: Callable[[], Any] = uvloop.new_event_loop
+    return factory
 
 
 def import_string(path: str) -> Any:
@@ -307,6 +330,8 @@ class Application:
         def split_kwargs(
             values: dict[str, Any]
         ) -> tuple[dict[str, Any], dict[str, Any]]:
+            if not converters:
+                return {}, values
             path_values: dict[str, Any] = {}
             extra_values: dict[str, Any] = {}
             for name, value in values.items():
@@ -327,10 +352,15 @@ class Application:
             path_kwargs: dict[str, Any],
             extra_kwargs: dict[str, Any],
         ) -> Any:
-            values = {**pattern.kwargs, **path_kwargs, **extra_kwargs}
+            if pattern.kwargs:
+                values = {**pattern.kwargs, **path_kwargs, **extra_kwargs}
+            elif path_kwargs:
+                values = {**path_kwargs, **extra_kwargs}
+            else:
+                values = extra_kwargs
             if view_wants_request:
-                return view(request, **values)
-            return view(**values)
+                return view(request, **values) if values else view(request)
+            return view(**values) if values else view()
 
         def build_request(
             raw_request: Any,
@@ -362,27 +392,37 @@ class Application:
         if view_is_async or has_middleware:
             chain = self._ensure_middleware_chain() if has_middleware else None
 
-            async def async_handler(raw_request: Any = None, **kwargs: Any) -> Any:
+            async def async_handler(
+                completion: Any, raw_request: Any = None, /, **kwargs: Any
+            ) -> None:
                 try:
-                    path_kwargs, extra_kwargs = split_kwargs(kwargs)
-                    request = (
-                        build_request(raw_request, path_kwargs, extra_kwargs)
-                        if handler_needs_request
-                        else None
-                    )
-                    if has_middleware:
-                        assert request is not None and chain is not None
-                        request._alpha_handler = (  # type: ignore[attr-defined]
-                            lambda req: invoke(req, path_kwargs, extra_kwargs)
+                    try:
+                        path_kwargs, extra_kwargs = split_kwargs(kwargs)
+                        request = (
+                            build_request(raw_request, path_kwargs, extra_kwargs)
+                            if handler_needs_request
+                            else None
                         )
-                        response = chain(request)
-                    else:
-                        response = invoke(request, path_kwargs, extra_kwargs)
-                    if inspect.isawaitable(response):
-                        response = await response
-                except (Http404, PermissionDenied) as error:
-                    return _ensure_response(handle_error(error))
-                return _ensure_response(response)
+                        if has_middleware:
+                            assert request is not None and chain is not None
+                            request._alpha_handler = (  # type: ignore[attr-defined]
+                                lambda req: invoke(req, path_kwargs, extra_kwargs)
+                            )
+                            response = chain(request)
+                        else:
+                            response = invoke(request, path_kwargs, extra_kwargs)
+                        if inspect.isawaitable(response):
+                            response = await response
+                    except (Http404, PermissionDenied) as error:
+                        response = handle_error(error)
+                    response = _ensure_response(response)
+                except BaseException as error:
+                    completion.finish(None, error)
+                    if isinstance(error, (CancelledError, KeyboardInterrupt, SystemExit)):
+                        raise
+                else:
+                    # Finish in this task's current loop turn.
+                    completion.finish(response, None)
 
             async_handler.__alphaapi_async__ = True  # type: ignore[attr-defined]
             return async_handler, True, view
@@ -474,6 +514,7 @@ class Application:
         return {
             "params": params,
             "is_async": is_async,
+            "completes_async_response": is_async,
             "status_code": 200,
         }
 
@@ -532,6 +573,7 @@ class Application:
         workers: int | None = None,
         max_body_size: int | None = None,
         access_log: bool | None = None,
+        event_loop: str | None = None,
     ) -> None:
         """Start the Rust server and block until shutdown."""
         self._ensure_registered()
@@ -588,7 +630,8 @@ class Application:
             except BaseException as error:  # re-raised on the calling thread
                 failure.append(error)
 
-        self._core.start_event_loop()
+        factory = _event_loop_factory(self.settings.EVENT_LOOP if event_loop is None else event_loop)
+        self._core.start_event_loop(factory)
         previous_handler: Any = None
         handler_installed = False
         try:

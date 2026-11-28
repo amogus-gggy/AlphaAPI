@@ -52,7 +52,7 @@ class Result:
 
     @property
     def rps(self) -> float:
-        return self.requests / self.seconds
+        return (self.requests - self.errors) / self.seconds
 
 
 def ensure_loadgen() -> str | None:
@@ -86,8 +86,9 @@ def run_load_rust(
     # "2323 req/s  8.609s  20000 requests  0 errors"
     parts = output.split()
     seconds = float(parts[2].rstrip("s"))
+    total = int(parts[3])
     errors = int(parts[-2])
-    return Result("", requests, seconds, errors)
+    return Result("", total, seconds, errors)
 
 
 # -- pure-Python fallback --------------------------------------------------
@@ -99,6 +100,7 @@ def _worker(
     count: int,
     barrier: threading.Barrier,
     errors: list[int],
+    index: int,
 ) -> None:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     local_errors = 0
@@ -118,21 +120,21 @@ def _worker(
                 pass
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     connection.close()
-    errors[0] = local_errors
+    errors[index] = local_errors
 
 
 def run_load_python(port: int, path: str, total: int, concurrency: int) -> Result:
-    per_thread = max(1, total // concurrency)
-    actual = per_thread * concurrency
+    concurrency = min(concurrency, total)
+    per_thread, remainder = divmod(total, concurrency)
     barrier = threading.Barrier(concurrency + 1)
-    errors = [0]
+    errors = [0] * concurrency
     threads = [
         threading.Thread(
             target=_worker,
-            args=(port, path, per_thread, barrier, errors),
+            args=(port, path, per_thread + (index < remainder), barrier, errors, index),
             daemon=True,
         )
-        for _ in range(concurrency)
+        for index in range(concurrency)
     ]
     for thread in threads:
         thread.start()
@@ -141,7 +143,7 @@ def run_load_python(port: int, path: str, total: int, concurrency: int) -> Resul
     barrier.wait()
     for thread in threads:
         thread.join()
-    return Result("", actual, time.perf_counter() - started, errors[0])
+    return Result("", total, time.perf_counter() - started, sum(errors))
 
 
 # -- servers ---------------------------------------------------------------
@@ -204,6 +206,8 @@ def main() -> None:
         help="use the pure-Python load client instead of the Rust one",
     )
     args = parser.parse_args()
+    if args.requests <= 0 or args.concurrency <= 0:
+        parser.error("--requests and --concurrency must be positive")
 
     loadgen = None if args.python_load else ensure_loadgen()
     client = "Rust loadgen" if loadgen else "Python threads"

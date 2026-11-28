@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import sys
+import weakref
 
+import pytest
 from alphaapi import (
     Application,
     Client,
@@ -21,6 +24,15 @@ from alphaapi.urls import clear_patterns
 
 def _json(response):
     return json.loads(response.content)
+
+
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="CPython reference counting")
+def test_response_header_assignment_does_not_create_a_reference_cycle():
+    response = JsonResponse({"ok": True}, headers={"X-Test": "yes"})
+    assert response.get_all_headers("x-test") == ["yes"]
+    reference = weakref.ref(response)
+    del response
+    assert reference() is None
 
 
 def test_security_headers_are_present_on_early_responses():

@@ -10,6 +10,17 @@ def json_endpoint(request):
     return JsonResponse({"message": "Hello, World!", "number": 42, "ok": True})
 
 
+async def async_json_endpoint(request):
+    return json_endpoint(request)
+
+
+cached_response = json_endpoint(None)
+
+
+def cached_json_endpoint(request):
+    return cached_response
+
+
 def plaintext_endpoint(request):
     return "Hello, World!"
 
@@ -20,6 +31,8 @@ def item_endpoint(request, item_id: int):
 
 urlpatterns = [
     path("/json", json_endpoint),
+    path("/async-json", async_json_endpoint),
+    path("/cached-json", cached_json_endpoint),
     path("/plaintext", plaintext_endpoint),
     path("/items/<int:item_id>", item_endpoint),
 ]

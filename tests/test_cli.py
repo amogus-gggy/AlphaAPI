@@ -82,10 +82,13 @@ def test_run_options_do_not_override_settings_defaults(monkeypatch):
     main(["runserver", "demo.app:app"])
     assert app.kwargs["max_body_size"] is None
     assert app.kwargs["access_log"] is None
+    assert "event_loop" not in app.kwargs
 
     main(["runserver", "demo.app:app", "--access-log", "--max-body-size", "1024"])
     assert app.kwargs["max_body_size"] == 1024
     assert app.kwargs["access_log"] is True
+    main(["runserver", "demo.app:app", "--loop", "uvloop"])
+    assert app.kwargs["event_loop"] == "uvloop"
 
 
 def test_reload_command_omits_unset_options():
@@ -95,6 +98,9 @@ def test_reload_command_omits_unset_options():
     command = cli._command(args)
     assert "--max-body-size" not in command
     assert "--access-log" not in command
+    assert "--loop" not in command
+    selected = parser.parse_args(["demo.app:app", "--loop", "auto"])
+    assert cli._command(selected)[-2:] == ["--loop", "auto"]
 
 
 def _free_port() -> int:

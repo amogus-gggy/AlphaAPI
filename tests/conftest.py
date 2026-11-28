@@ -49,11 +49,11 @@ class RunningServer:
 def start_server():
     servers: list[RunningServer] = []
 
-    def start(app, port: int | None = None) -> RunningServer:
+    def start(app, port: int | None = None, *, workers: int | None = None) -> RunningServer:
         port = port or free_port()
         thread = threading.Thread(
             target=app.run,
-            kwargs={"host": "127.0.0.1", "port": port},
+            kwargs={"host": "127.0.0.1", "port": port, "workers": workers},
             daemon=True,
         )
         thread.start()

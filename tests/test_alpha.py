@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import sys
 import threading
+import weakref
+from contextvars import ContextVar
 from uuid import UUID
 
 import pytest
 from alphaapi import (
     Application,
+    Client,
     Http404,
     HTTPException,
     HttpResponse,
@@ -15,12 +20,13 @@ from alphaapi import (
     JsonResponse,
     MiddlewareMixin,
     PermissionDenied,
+    StreamingHttpResponse,
     View,
     include,
     path,
     reverse,
 )
-from alphaapi.urls import clear_patterns
+from alphaapi.urls import ImproperlyConfigured, clear_patterns
 
 
 class Boom(Exception):
@@ -485,7 +491,8 @@ def test_404_and_405(client):
     assert json.loads(body) == {"detail": "Not Found"}
 
 
-def test_lifecycle_hooks(start_server):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_lifecycle_hooks(start_server, workers):
     started = threading.Event()
     stopped = threading.Event()
     clear_patterns()
@@ -499,11 +506,123 @@ def test_lifecycle_hooks(start_server):
     def shutdown():
         stopped.set()
 
-    server = start_server(app)
+    server = start_server(app, workers=workers)
     assert started.wait(5)
     assert not stopped.is_set()
+    assert server.request("GET", "/")[0] == 200
     server.stop()
     assert stopped.wait(5)
+
+
+def test_single_worker_keeps_request_contexts_isolated(start_server):
+    context = ContextVar("request_value", default="unset")
+
+    def set_context():
+        context.set("sync view")
+        return JsonResponse({"context": context.get()})
+
+    async def read_context():
+        return JsonResponse({"context": context.get()})
+
+    app = Application(urlpatterns=[path("set/", set_context), path("read/", read_context)])
+    server = start_server(app, workers=1)
+    assert json.loads(server.request("GET", "/set/")[2]) == {"context": "sync view"}
+    assert json.loads(server.request("GET", "/read/")[2]) == {"context": "unset"}
+
+
+def test_cancelled_async_view_reaches_exception_handler(start_server):
+    async def cancel():
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError("cancelled view")
+
+    app = Application(urlpatterns=[path("cancel/", cancel)])
+
+    @app.exception_handler(asyncio.CancelledError)
+    async def handle_cancelled(request, error):
+        return JsonResponse({"detail": str(error)}, status=409)
+
+    server = start_server(app, workers=1)
+    status, _, body = server.request("GET", "/cancel/")
+    assert status == 409
+    assert json.loads(body) == {"detail": "cancelled view"}
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "auto", "uvloop"])
+def test_event_loop_backend_is_shared_with_hooks_and_streaming(backend):
+    if backend != "asyncio":
+        uvloop = pytest.importorskip("uvloop")
+    loops = []
+
+    async def stream():
+        loops.append(asyncio.get_running_loop())
+        await asyncio.sleep(0)
+        yield b"ok"
+
+    async def view():
+        loops.append(asyncio.get_running_loop())
+        return StreamingHttpResponse(stream())
+
+    app = Application(urlpatterns=[path("stream/", view)], settings_config={"EVENT_LOOP": backend})
+
+    @app.on_startup
+    async def startup():
+        loops.append(asyncio.get_running_loop())
+
+    @app.on_shutdown
+    async def shutdown():
+        loops.append(asyncio.get_running_loop())
+
+    with Client(app) as client:
+        assert client.get("/stream/").content == b"ok"
+
+    assert len(loops) == 4
+    assert all(loop is loops[0] for loop in loops)
+    if backend != "asyncio":
+        assert isinstance(loops[0], uvloop.Loop)
+
+
+def test_auto_falls_back_when_uvloop_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "uvloop", None)
+
+    async def view():
+        return JsonResponse({"loop": isinstance(asyncio.get_running_loop(), asyncio.BaseEventLoop)})
+
+    app = Application(urlpatterns=[path("loop/", view)], settings_config={"EVENT_LOOP": "auto"})
+    with Client(app) as client:
+        assert json.loads(client.get("/loop/").content) == {"loop": True}
+
+    with pytest.raises(ImproperlyConfigured, match="uvloop"):
+        app.run(event_loop="uvloop")
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "uvloop"])
+def test_async_request_survives_gc_while_waiting(backend):
+    if backend == "uvloop":
+        pytest.importorskip("uvloop")
+
+    async def view():
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        pending = weakref.ref(future)
+
+        def wake_request():
+            # Reach the suspended request only through the weak reference.
+            gc.collect()
+            waiting = pending()
+            if waiting is not None:
+                waiting.set_result("resumed")
+
+        loop.call_soon(wake_request)
+        return JsonResponse({"state": await future})
+
+    app = Application(
+        urlpatterns=[path("gc/", view)],
+        settings_config={"EVENT_LOOP": backend, "REQUEST_TIMEOUT": 1},
+    )
+    with Client(app) as client:
+        response = client.get("/gc/")
+        assert response.status_code == 200
+        assert json.loads(response.content) == {"state": "resumed"}
 
 
 def test_body_limit(start_server):

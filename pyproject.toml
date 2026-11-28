@@ -24,6 +24,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+uvloop = ["uvloop>=0.19; sys_platform != 'win32' and implementation_name == 'cpython'"]
 pydantic = ["pydantic>=2"]
 templates = ["jinja2>=3"]
 dev = [
