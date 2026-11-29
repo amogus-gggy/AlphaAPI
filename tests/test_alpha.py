@@ -530,12 +530,18 @@ def test_single_worker_keeps_request_contexts_isolated(start_server):
     assert json.loads(server.request("GET", "/read/")[2]) == {"context": "unset"}
 
 
-def test_cancelled_async_view_reaches_exception_handler(start_server):
+@pytest.mark.parametrize("backend", ["asyncio", "uvloop", "rsloop"])
+def test_cancelled_async_view_reaches_exception_handler(start_server, backend):
+    if backend != "asyncio":
+        pytest.importorskip(backend)
+
     async def cancel():
         await asyncio.sleep(0)
         raise asyncio.CancelledError("cancelled view")
 
-    app = Application(urlpatterns=[path("cancel/", cancel)])
+    app = Application(
+        urlpatterns=[path("cancel/", cancel)], settings_config={"EVENT_LOOP": backend}
+    )
 
     @app.exception_handler(asyncio.CancelledError)
     async def handle_cancelled(request, error):
