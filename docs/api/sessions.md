@@ -37,8 +37,8 @@ signed so clients cannot tamper with it.
 
 ### Session stores
 
-The default store is process-local memory. It is fine for development and
-single-process deployments. For multiple workers or hosts, subclass
+The default store is process-local memory shared by the HTTP workers in that
+process. For deployments with multiple processes or hosts, subclass
 `SessionStore` and pass an instance to the middleware:
 
 ```python

@@ -32,22 +32,23 @@ alphaapi runserver project.app:app --reload
 alphaapi runserver project.app:app --settings project.settings
 ```
 
-Options that are not supplied fall back to your settings module. This matters
-for `--max-body-size` and `--access-log`, where the CLI default would otherwise
-override project settings.
+When `--max-body-size`, `--access-log`, or `--loop` is omitted, the application
+uses its `MAX_BODY_SIZE`, `ACCESS_LOG`, or `EVENT_LOOP` setting.
 
 | Option | Meaning |
 | --- | --- |
 | `--host` | Bind address (default `127.0.0.1`) |
 | `--port` | Port (default `8000`) |
-| `--workers` | Tokio worker threads |
-| `--loop` | Python event-loop backend (`asyncio`, `rsloop`, `uvloop`, or `auto`). See [`EVENT_LOOP`](settings.md#runtime-limits). |
+| `--workers` | HTTP worker count. Defaults to half the available logical CPUs, rounded up, with a minimum of one. io_uring requires one worker. |
+| `--loop` | Python event-loop backend (`asyncio`, `rsloop`, `uvloop`, or `auto`). See [`EVENT_LOOP`](settings.md#python-event-loop). |
 | `--max-body-size` | Maximum request body size in bytes |
 | `--access-log` | Enable access logging |
 | `--reload` | Restart when `.py` or `.toml` files change |
 | `--settings` | Settings module, e.g. `project.settings` |
 
 `run` is accepted as an alias for `runserver`.
+
+On Linux, select the Rust HTTP transport with [`ALPHAAPI_TRANSPORT`](../tutorials/deployment.md#http-transport).
 
 ## Inspect routes
 

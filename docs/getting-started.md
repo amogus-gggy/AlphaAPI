@@ -1,19 +1,36 @@
 # Getting started
 
-This guide takes you from a clean checkout to a running AlphaAPI project.
+This guide installs AlphaAPI and starts a new project.
 
 ## Requirements
 
-- Python 3.9 or newer
-- A Rust toolchain (`rustup`) for building the extension from source
+AlphaAPI requires Python 3.9 or later. Installing a compatible wheel requires
+only Python and pip. A source build also requires a Rust toolchain and a
+platform linker.
 
 ## Install
 
-```bash
-python -m venv .venv
-. .venv/bin/activate
-pip install alphaapi
-```
+=== "Linux and macOS"
+
+    ```bash
+    python3 -m venv .venv
+    . .venv/bin/activate
+    python -m pip install alphaapi
+    ```
+
+=== "Windows PowerShell"
+
+    ```powershell
+    py -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install alphaapi
+    ```
+
+The release workflow is configured to publish Linux x86-64 and Windows x64
+wheels and a source archive. Wheel availability depends on the selected version
+and platform. Check the [PyPI file list](https://pypi.org/project/alphaapi/#files)
+for a published release. If pip builds from source on Windows, install Rust
+with the MSVC toolchain and Visual Studio Build Tools with C++ support.
 
 To develop from source, clone the repository and install the editable package
 (requires a Rust toolchain):
@@ -21,7 +38,7 @@ To develop from source, clone the repository and install the editable package
 ```bash
 git clone https://github.com/amogus-gggy/AlphaAPI.git
 cd AlphaAPI
-pip install -e .
+python -m pip install -e .
 ```
 
 ## Scaffold a project
@@ -265,8 +282,8 @@ Rust core. At request time the Rust server:
 4. Calls the Python view.
 5. Encodes JSON responses in Rust when possible.
 
-Sync views without middleware run inline on the Tokio worker. Async views and
-middleware run on a dedicated asyncio event loop.
+By default, sync views without middleware run inline on the HTTP worker.
+Async views and middleware use the dedicated [application event loop](api/settings.md#python-event-loop).
 
 ## Next steps
 

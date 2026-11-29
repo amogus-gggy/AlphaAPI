@@ -61,8 +61,11 @@ async-first execution model and an HTTP core written in Rust.
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-pip install alphaapi
+python -m pip install alphaapi
 ```
+
+See [Getting started](getting-started.md#install) for Windows PowerShell and
+source installation.
 
 Create `main.py`:
 

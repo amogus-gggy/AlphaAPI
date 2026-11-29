@@ -80,18 +80,24 @@ See [Security](security.md) for host validation, CORS, CSRF, and signed cookies.
 `REQUEST_TIMEOUT` is in seconds. `MAX_CONCURRENT_REQUESTS` caps in-flight
 requests: excess requests are rejected immediately with `503 Service
 Unavailable` (admission control, not queueing). `OFFLOAD_SYNC_VIEWS` moves
-blocking sync views off the Tokio worker threads.
+blocking sync views to Tokio's blocking pool.
 
-`EVENT_LOOP` accepts `"asyncio"`, `"uvloop"`, `"rsloop"`, and `"auto"`.
-Install `alphaapi[rsloop]` to use rsloop on CPython 3.10+ with Windows 10+,
-Linux 6.1+, or macOS 13+. See [rsloop's installation instructions](https://github.com/RustedBytes/rsloop#install)
-for platform and wheel availability. Install `alphaapi[uvloop]` to use uvloop
-on supported Unix platforms with CPython. `"auto"` selects uvloop when
-available and uses the asyncio event loop policy otherwise. Async views,
-async exception handlers, streaming, and lifecycle hooks share the selected
-application loop.
-Use `--loop` with `runserver` or `event_loop` in `Application.run()` to override
-the setting.
+### Python event loop
+
+Async views, async exception handlers, async streaming, and lifecycle hooks
+share the application loop selected by `EVENT_LOOP`.
+
+| Value | Behavior |
+| --- | --- |
+| `"asyncio"` | Uses the standard-library event loop. This is the default. |
+| `"auto"` | Uses uvloop when installed on a supported platform. Uses asyncio otherwise, including on Windows. |
+| `"uvloop"` | Uses uvloop on supported Unix platforms with CPython. Install with `alphaapi[uvloop]`. |
+| `"rsloop"` | Uses rsloop on supported Windows, Linux, and macOS platforms with CPython 3.10 or later. Install with `alphaapi[rsloop]`. See [rsloop's installation instructions](https://github.com/RustedBytes/rsloop#install) for wheel availability. |
+
+Explicit `uvloop` and `rsloop` selections raise a configuration error if the
+backend is unavailable. Use `runserver --loop` or `Application.run(event_loop=...)`
+to override the setting for a run. The Rust server selects its
+[HTTP transport](../tutorials/deployment.md#http-transport) independently.
 
 ### HTTP/2
 
@@ -161,6 +167,10 @@ See [Static files](static-files.md), [Templates](templates.md), and
 The `ALPHAAPI_SETTINGS_MODULE` environment variable selects a settings module
 when no explicit module is configured. The CLI `--settings` flag sets it before
 loading the app.
+
+On Linux, `ALPHAAPI_TRANSPORT` selects the Rust HTTP transport and
+`ALPHAAPI_URING_ACCEPT_DEPTH` controls io_uring's pending accepts. See
+[HTTP transport](../tutorials/deployment.md#http-transport) for supported values.
 
 ## Reference
 

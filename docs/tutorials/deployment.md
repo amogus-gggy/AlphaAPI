@@ -180,9 +180,33 @@ python manage.py --host 127.0.0.1 --port 8000 --workers 4
 Bind to loopback and let the reverse proxy handle public traffic. Set
 `--access-log` or `ACCESS_LOG = True` to emit request logs.
 
-Workers control the Tokio networking runtime. Python execution is still
-serialized by the GIL, so more workers do not make CPU-bound Python faster.
-Raise the count when sync views block on I/O, and prefer async views for I/O.
+`--workers` sets the HTTP worker count. When omitted, AlphaAPI uses half the
+available logical CPUs, rounded up, with a minimum of one. Prefer async views
+for I/O. Extra Tokio workers can keep the server responsive when sync views
+block on I/O.
+
+### HTTP transport
+
+On Linux, `ALPHAAPI_TRANSPORT` selects the Rust networking backend.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Tries io_uring with one HTTP worker. Uses Tokio if ring creation fails or the server runs with multiple workers. |
+| `tokio` | Uses Tokio for any worker count. |
+| `uring` | Requires one HTTP worker and a kernel that permits creating an io_uring ring. Startup fails if either requirement is unmet. |
+
+Run the same Python event-loop backend on either transport on Linux:
+
+```bash
+ALPHAAPI_TRANSPORT=uring alphaapi runserver blogsite.app:app --workers 1 --loop asyncio
+ALPHAAPI_TRANSPORT=tokio alphaapi runserver blogsite.app:app --workers 1 --loop asyncio
+```
+
+Check the startup line for `io_uring` or `Tokio`. When using io_uring,
+`ALPHAAPI_URING_ACCEPT_DEPTH` sets the number of pending accepts. The default is
+`32`, with valid values from `1` to `1024`. Windows and macOS use Tokio. See the
+[Python event-loop settings](../api/settings.md#python-event-loop) for the
+backends available through `--loop`.
 
 ### systemd example
 
