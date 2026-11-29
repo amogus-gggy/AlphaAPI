@@ -46,6 +46,7 @@ const GATEWAY_TIMEOUT_BODY: &[u8] = b"{\"detail\":\"Gateway Timeout\"}";
 /// A dedicated Python event loop thread used to drive `async def` handlers.
 struct PyLoop {
     bridge: OnceLock<Arc<pyaio::Bridge>>,
+    task_result_preserves_cancellation: bool,
     loop_obj: Py<PyAny>,
     schedule: Py<PyAny>,
     ensure_future: Py<PyAny>,
@@ -82,6 +83,10 @@ impl PyLoop {
 
         Ok(Arc::new(Self {
             bridge: OnceLock::new(),
+            // Before Python 3.11, Task.result() can replace a view's
+            // CancelledError with an empty one. Use the wrapper's direct
+            // completion path on those interpreters to preserve the error.
+            task_result_preserves_cancellation: py.version_info() >= (3, 11),
             loop_obj: loop_obj.unbind(),
             schedule,
             ensure_future,
@@ -1602,7 +1607,8 @@ async fn dispatch_async(
     };
 
     let route = &state.routes[route_index];
-    if route.spec.completes_async_response
+    if event_loop.task_result_preserves_cancellation
+        && route.spec.completes_async_response
         && (route.spec.params.is_empty()
             || matches!(route.spec.params.as_slice(), [param] if param.kind == ParamKind::Request && param.positional))
     {
