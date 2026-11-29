@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import sys
 import threading
 import weakref
@@ -493,6 +494,9 @@ def test_404_and_405(client):
 
 @pytest.mark.parametrize("workers", [1, 2])
 def test_lifecycle_hooks(start_server, workers):
+    if workers == 2 and sys.platform == "linux" and os.getenv("ALPHAAPI_TRANSPORT") == "uring":
+        pytest.skip("io_uring requires one HTTP worker")
+
     started = threading.Event()
     stopped = threading.Event()
     clear_patterns()
@@ -555,10 +559,10 @@ def test_cancelled_async_view_reaches_exception_handler(start_server, backend):
 
 @pytest.mark.parametrize("backend", ["asyncio", "auto", "uvloop", "rsloop"])
 def test_event_loop_backend_is_shared_with_hooks_and_streaming(backend):
-    if backend != "asyncio":
-        loop_type = pytest.importorskip("uvloop" if backend == "auto" else backend).Loop
+    if backend == "asyncio" or (backend == "auto" and sys.platform == "win32"):
+        loop_type = asyncio.BaseEventLoop
     else:
-        loop_type = asyncio.AbstractEventLoop
+        loop_type = pytest.importorskip("uvloop" if backend == "auto" else backend).Loop
     loops = []
 
     async def stream():
