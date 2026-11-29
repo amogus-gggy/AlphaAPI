@@ -110,7 +110,11 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int, default=None)
-    parser.add_argument("--loop", choices=("asyncio", "auto", "uvloop"), help="Python event loop backend")
+    parser.add_argument(
+        "--loop",
+        choices=("asyncio", "auto", "uvloop", "rsloop"),
+        help="Python event loop backend",
+    )
     # ``None`` means "use the settings module value" rather than overriding it
     # with argparse's default.
     parser.add_argument("--max-body-size", type=int, default=None)

@@ -89,6 +89,8 @@ def test_run_options_do_not_override_settings_defaults(monkeypatch):
     assert app.kwargs["access_log"] is True
     main(["runserver", "demo.app:app", "--loop", "uvloop"])
     assert app.kwargs["event_loop"] == "uvloop"
+    main(["runserver", "demo.app:app", "--loop", "rsloop"])
+    assert app.kwargs["event_loop"] == "rsloop"
 
 
 def test_reload_command_omits_unset_options():

@@ -45,21 +45,31 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRA
 def _event_loop_factory(backend: str) -> Callable[[], Any] | None:
     if backend == "asyncio":
         return None
-    if backend not in ("auto", "uvloop"):
-        raise ImproperlyConfigured("EVENT_LOOP must be asyncio, auto, or uvloop")
-    if sys.platform == "win32" or sys.implementation.name != "cpython":
+    if backend not in ("auto", "uvloop", "rsloop"):
+        raise ImproperlyConfigured("EVENT_LOOP must be asyncio, auto, uvloop, or rsloop")
+
+    module_name = "uvloop" if backend == "auto" else backend
+    if module_name == "uvloop" and (
+        sys.platform == "win32" or sys.implementation.name != "cpython"
+    ):
         if backend == "auto":
             return None
         raise ImproperlyConfigured("uvloop requires CPython on a supported Unix platform")
+    if module_name == "rsloop" and (
+        sys.implementation.name != "cpython" or sys.version_info < (3, 10)
+    ):
+        raise ImproperlyConfigured("rsloop requires CPython 3.10 or later on a supported platform")
     try:
-        uvloop = importlib.import_module("uvloop")
+        module = importlib.import_module(module_name)
     except ModuleNotFoundError as error:
-        if error.name != "uvloop":
+        if error.name != module_name:
             raise
         if backend == "auto":
             return None
-        raise ImproperlyConfigured("Install alphaapi[uvloop] to use the uvloop backend") from error
-    factory: Callable[[], Any] = uvloop.new_event_loop
+        raise ImproperlyConfigured(
+            f"Install alphaapi[{module_name}] to use the {module_name} backend"
+        ) from error
+    factory: Callable[[], Any] = module.new_event_loop
     return factory
 
 
@@ -394,7 +404,7 @@ class Application:
 
             async def async_handler(
                 completion: Any, raw_request: Any = None, /, **kwargs: Any
-            ) -> None:
+            ) -> Any:
                 try:
                     try:
                         path_kwargs, extra_kwargs = split_kwargs(kwargs)
@@ -417,12 +427,17 @@ class Application:
                         response = handle_error(error)
                     response = _ensure_response(response)
                 except BaseException as error:
+                    if completion is None:
+                        raise
                     completion.finish(None, error)
                     if isinstance(error, (CancelledError, KeyboardInterrupt, SystemExit)):
                         raise
                 else:
+                    if completion is None:
+                        return response
                     # Finish in this task's current loop turn.
                     completion.finish(response, None)
+                    return None
 
             async_handler.__alphaapi_async__ = True  # type: ignore[attr-defined]
             return async_handler, True, view
@@ -575,7 +590,11 @@ class Application:
         access_log: bool | None = None,
         event_loop: str | None = None,
     ) -> None:
-        """Start the Rust server and block until shutdown."""
+        """Start the Rust server and block until shutdown.
+
+        Pass ``event_loop`` to override the application's ``EVENT_LOOP`` setting.
+        Supported values are ``asyncio``, ``rsloop``, ``uvloop``, and ``auto``.
+        """
         self._ensure_registered()
         self._ensure_exception_handlers()
 

@@ -82,11 +82,14 @@ requests: excess requests are rejected immediately with `503 Service
 Unavailable` (admission control, not queueing). `OFFLOAD_SYNC_VIEWS` moves
 blocking sync views off the Tokio worker threads.
 
-`EVENT_LOOP` accepts `"asyncio"`, `"uvloop"`, and `"auto"`. Install
-`alphaapi[uvloop]` to use uvloop on supported Unix platforms with CPython.
-`"auto"` falls back to the asyncio event loop policy when uvloop is absent
-or the platform is unsupported. The backend is selected per application
-and is shared by async views, streaming, and lifecycle hooks.
+`EVENT_LOOP` accepts `"asyncio"`, `"uvloop"`, `"rsloop"`, and `"auto"`.
+Install `alphaapi[rsloop]` to use rsloop on CPython 3.10+ with Windows 10+,
+Linux 6.1+, or macOS 13+. See [rsloop's installation instructions](https://github.com/RustedBytes/rsloop#install)
+for platform and wheel availability. Install `alphaapi[uvloop]` to use uvloop
+on supported Unix platforms with CPython. `"auto"` selects uvloop when
+available and uses the asyncio event loop policy otherwise. Async views,
+async exception handlers, streaming, and lifecycle hooks share the selected
+application loop.
 Use `--loop` with `runserver` or `event_loop` in `Application.run()` to override
 the setting.
 

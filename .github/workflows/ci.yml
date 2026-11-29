@@ -40,7 +40,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install package
+        if: runner.os != 'Windows'
         run: pip install -e ".[dev,uvloop]"
+      - name: Install package with rsloop on Windows
+        if: runner.os == 'Windows'
+        run: pip install -e ".[dev,rsloop]"
       - name: Test
         run: pytest -q
 

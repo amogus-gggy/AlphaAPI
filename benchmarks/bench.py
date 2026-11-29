@@ -60,7 +60,8 @@ def ensure_loadgen() -> str | None:
     source = ROOT / "loadgen.rs"
     if not source.exists():
         return None
-    target = Path(tempfile.gettempdir()) / "alphaapi-loadgen"
+    filename = "alphaapi-loadgen.exe" if os.name == "nt" else "alphaapi-loadgen"
+    target = Path(tempfile.gettempdir()) / filename
     try:
         if not target.exists() or target.stat().st_mtime < source.stat().st_mtime:
             subprocess.run(
@@ -201,6 +202,12 @@ def main() -> None:
     parser.add_argument("--path", default="/json")
     parser.add_argument("--fastapi", action="store_true", help="also benchmark FastAPI")
     parser.add_argument(
+        "--loop",
+        action="append",
+        choices=("asyncio", "uvloop", "rsloop", "auto"),
+        help="AlphaAPI loop backend (repeat to compare backends, default: asyncio)",
+    )
+    parser.add_argument(
         "--python-load",
         action="store_true",
         help="use the pure-Python load client instead of the Rust one",
@@ -212,7 +219,10 @@ def main() -> None:
     loadgen = None if args.python_load else ensure_loadgen()
     client = "Rust loadgen" if loadgen else "Python threads"
 
-    scenarios = [("AlphaAPI", "server_alpha.py", {})]
+    scenarios = [
+        (f"AlphaAPI ({backend})", "server_alpha.py", {"ALPHAAPI_BENCH_LOOP": backend})
+        for backend in args.loop or ["asyncio"]
+    ]
     if args.fastapi:
         scenarios.append(("FastAPI + uvicorn", "server_fastapi.py", {}))
 
@@ -220,6 +230,7 @@ def main() -> None:
     print(f"{'server':22} {'req/s':>12} {'time':>12} {'errors':>8}")
     print("-" * 58)
 
+    errors = 0
     for name, server, env in scenarios:
         result = benchmark(
             name,
@@ -231,6 +242,9 @@ def main() -> None:
             env,
         )
         print(f"{name:22} {result.rps:12,.0f} {result.seconds:11.3f}s {result.errors:8d}")
+        errors += result.errors
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

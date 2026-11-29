@@ -547,10 +547,12 @@ def test_cancelled_async_view_reaches_exception_handler(start_server):
     assert json.loads(body) == {"detail": "cancelled view"}
 
 
-@pytest.mark.parametrize("backend", ["asyncio", "auto", "uvloop"])
+@pytest.mark.parametrize("backend", ["asyncio", "auto", "uvloop", "rsloop"])
 def test_event_loop_backend_is_shared_with_hooks_and_streaming(backend):
     if backend != "asyncio":
-        uvloop = pytest.importorskip("uvloop")
+        loop_type = pytest.importorskip("uvloop" if backend == "auto" else backend).Loop
+    else:
+        loop_type = asyncio.AbstractEventLoop
     loops = []
 
     async def stream():
@@ -577,8 +579,7 @@ def test_event_loop_backend_is_shared_with_hooks_and_streaming(backend):
 
     assert len(loops) == 4
     assert all(loop is loops[0] for loop in loops)
-    if backend != "asyncio":
-        assert isinstance(loops[0], uvloop.Loop)
+    assert isinstance(loops[0], loop_type)
 
 
 def test_auto_falls_back_when_uvloop_is_missing(monkeypatch):
@@ -595,10 +596,42 @@ def test_auto_falls_back_when_uvloop_is_missing(monkeypatch):
         app.run(event_loop="uvloop")
 
 
-@pytest.mark.parametrize("backend", ["asyncio", "uvloop"])
+def test_missing_rsloop_reports_install_extra(monkeypatch):
+    monkeypatch.setitem(sys.modules, "rsloop", None)
+    app = Application()
+    with pytest.raises(ImproperlyConfigured, match=r"alphaapi\[rsloop\]"):
+        app.run(event_loop="rsloop")
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "uvloop", "rsloop"])
+def test_async_request_uses_application_task_factory(backend):
+    if backend != "asyncio":
+        pytest.importorskip(backend)
+    created = weakref.WeakSet()
+
+    def factory(loop, coro, **kwargs):
+        task = asyncio.Task(coro, loop=loop)
+        created.add(task)
+        return task
+
+    async def view():
+        await asyncio.sleep(0)
+        return JsonResponse({"uses_factory": asyncio.current_task() in created})
+
+    app = Application(urlpatterns=[path("factory/", view)], settings_config={"EVENT_LOOP": backend})
+
+    @app.on_startup
+    async def install_factory():
+        asyncio.get_running_loop().set_task_factory(factory)
+
+    with Client(app) as client:
+        assert client.get("/factory/").json() == {"uses_factory": True}
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "uvloop", "rsloop"])
 def test_async_request_survives_gc_while_waiting(backend):
-    if backend == "uvloop":
-        pytest.importorskip("uvloop")
+    if backend != "asyncio":
+        pytest.importorskip(backend)
 
     async def view():
         loop = asyncio.get_running_loop()

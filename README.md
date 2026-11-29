@@ -519,16 +519,21 @@ style entry points are just thin wrappers around `alphaapi.cli`.
 
 ### Python event loop
 
-On supported Unix platforms with CPython, install the uvloop extra and select it:
+AlphaAPI defaults to `asyncio`. Select an optional backend with `--loop`,
+`EVENT_LOOP` in your settings, or `event_loop` in `app.run()`.
 
 ```bash
+pip install 'alphaapi[rsloop]'
+alphaapi runserver project.app:app --loop rsloop
+
 pip install 'alphaapi[uvloop]'
 alphaapi runserver project.app:app --loop uvloop
 ```
 
-Use `EVENT_LOOP = "uvloop"` in your settings, or pass `event_loop="uvloop"`
-to `app.run()`. The `auto` option selects uvloop when available and uses the
-default asyncio event loop policy otherwise. The default option is `asyncio`.
+[rsloop](https://github.com/RustedBytes/rsloop) supports CPython 3.10+ on
+supported versions of Windows, Linux, and macOS. uvloop is available on
+supported Unix platforms with CPython. The `auto` option selects uvloop if
+available and uses the default asyncio event loop policy otherwise.
 
 ## Benchmarks
 
@@ -542,8 +547,13 @@ python benchmarks/bench.py --fastapi
 ```
 
 Set `WORKERS=1` to measure a single Tokio worker. Use `--path /json`,
-`--path /async-json`, or `--path /cached-json` to measure a fresh synchronous
-response, a fresh asynchronous response, or a reused response, respectively.
+`--path /async-json`, or `--path /async-yield` to compare equivalent sync,
+immediate async, and suspending async handlers. `/cached-json` measures a reused
+AlphaAPI response. This command compares asyncio and rsloop on `/async-json`.
+
+```bash
+python benchmarks/bench.py --path /async-json --loop asyncio --loop rsloop
+```
 
 Output on a 2-core Celeron N3350 (5,000 requests, concurrency 16, `/json`):
 
@@ -559,6 +569,12 @@ apples-to-apples comparison: AlphaAPI ran its multi-threaded Rust server while
 uvicorn used a single worker and synchronous FastAPI handlers. Check the runner
 and worker flags before quoting a ratio. Use `--python-load` to fall back to the
 dependency-free Python load client.
+
+### Profile-guided builds
+
+The [PGO build guide](benchmarks/pgo.md) trains a Rust release build with HTTP
+traffic across sync, async, and suspending views, then builds an optimized
+wheel from the collected profile.
 
 ## Documentation
 
@@ -623,6 +639,10 @@ serialization for dict/list values also happens in Rust.
   serialize the response in the same GIL attachment. With one worker, Tokio
   accepts connections and handles their I/O on the same thread. Async views
   and middleware run on a dedicated asyncio loop.
+- **Queued async dispatch.** For application views that take only a request
+  or no arguments, pyaio queues work from Tokio before acquiring the GIL.
+  The Python loop starts the coroutine and Rust serializes its response on the
+  loop thread. pyaio also bridges async streams and exception handlers.
 - **GIL-aware worker count.** Tokio workers default to half the available cores
   (minimum one); raise `workers=` if sync views block on I/O.
 

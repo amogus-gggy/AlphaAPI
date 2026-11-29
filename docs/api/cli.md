@@ -27,6 +27,7 @@ alphaapi startapp blog /tmp/mysite
 alphaapi runserver project.app:app
 alphaapi runserver project.app:app --host 0.0.0.0 --port 8000
 alphaapi runserver project.app:app --workers 4
+alphaapi runserver project.app:app --loop rsloop
 alphaapi runserver project.app:app --reload
 alphaapi runserver project.app:app --settings project.settings
 ```
@@ -40,6 +41,7 @@ override project settings.
 | `--host` | Bind address (default `127.0.0.1`) |
 | `--port` | Port (default `8000`) |
 | `--workers` | Tokio worker threads |
+| `--loop` | Python event-loop backend (`asyncio`, `rsloop`, `uvloop`, or `auto`). See [`EVENT_LOOP`](settings.md#runtime-limits). |
 | `--max-body-size` | Maximum request body size in bytes |
 | `--access-log` | Enable access logging |
 | `--reload` | Restart when `.py` or `.toml` files change |

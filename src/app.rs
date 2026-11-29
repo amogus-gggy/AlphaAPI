@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use pyaio_faq as pyaio;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PySet, PyString, PyTuple};
@@ -44,7 +45,7 @@ const GATEWAY_TIMEOUT_BODY: &[u8] = b"{\"detail\":\"Gateway Timeout\"}";
 
 /// A dedicated Python event loop thread used to drive `async def` handlers.
 struct PyLoop {
-    locals: pyo3_async_runtimes::TaskLocals,
+    bridge: OnceLock<Arc<pyaio::Bridge>>,
     loop_obj: Py<PyAny>,
     schedule: Py<PyAny>,
     ensure_future: Py<PyAny>,
@@ -62,7 +63,6 @@ impl PyLoop {
         let schedule = loop_obj.getattr("call_soon_threadsafe")?.unbind();
         let ensure_future = asyncio.getattr("ensure_future")?.unbind();
         let pending_requests = PySet::empty(py)?.unbind();
-        let locals = pyo3_async_runtimes::TaskLocals::new(loop_obj.clone());
         let loop_for_thread = loop_obj.clone().unbind();
 
         let handle = std::thread::Builder::new()
@@ -81,7 +81,7 @@ impl PyLoop {
             })?;
 
         Ok(Arc::new(Self {
-            locals,
+            bridge: OnceLock::new(),
             loop_obj: loop_obj.unbind(),
             schedule,
             ensure_future,
@@ -90,11 +90,37 @@ impl PyLoop {
         }))
     }
 
-    fn future<'py>(
-        &self,
-        awaitable: Bound<'py, PyAny>,
-    ) -> PyResult<impl std::future::Future<Output = PyResult<Py<PyAny>>> + Send> {
-        pyo3_async_runtimes::into_future_with_locals(&self.locals, awaitable)
+    fn future<'py>(&self, awaitable: Bound<'py, PyAny>) -> PyResult<pyaio::CallFuture<Py<PyAny>>> {
+        let py = awaitable.py();
+        let context = py
+            .import("contextvars")?
+            .call_method0("copy_context")?
+            .unbind();
+        let ensure_future = self.ensure_future.clone_ref(py);
+        let awaitable = awaitable.unbind();
+        Ok(self
+            .bridge()?
+            .call(
+                move |py| {
+                    // Keep asyncio's awaitable handling and the loop's task factory.
+                    context.bind(py).call_method1(
+                        pyo3::intern!(py, "run"),
+                        (ensure_future.bind(py), awaitable.bind(py)),
+                    )
+                },
+                |value| Ok(value.unbind()),
+            )
+            .detached())
+    }
+
+    fn bridge(&self) -> PyResult<&Arc<pyaio::Bridge>> {
+        if let Some(bridge) = self.bridge.get() {
+            return Ok(bridge);
+        }
+        Python::attach(|py| {
+            let bridge = pyaio::init(py, self.loop_obj.bind(py), Handle::current())?;
+            Ok(self.bridge.get_or_init(|| bridge))
+        })
     }
 
     fn dispatch_response(
@@ -1367,6 +1393,14 @@ async fn dispatch_async(
     };
 
     let route = &state.routes[route_index];
+    if route.spec.completes_async_response
+        && (route.spec.params.is_empty()
+            || matches!(route.spec.params.as_slice(), [param] if param.kind == ParamKind::Request && param.positional))
+    {
+        // These wrappers can be called without running user code during
+        // parameter binding. Queue the request before acquiring the GIL.
+        return dispatch_pyaio(&state, event_loop, route_index, request).await;
+    }
     let response = match Python::attach(|py| event_loop.dispatch_response(py, route, &request)) {
         Ok(future) => future,
         Err(CallError::Validation(failure)) => return validation_response(failure),
@@ -1385,6 +1419,61 @@ async fn dispatch_async(
             )
             .await
         }
+    }
+}
+
+async fn dispatch_pyaio(
+    state: &Arc<ServerState>,
+    event_loop: &Arc<PyLoop>,
+    route_index: usize,
+    request: RequestData,
+) -> BuiltResponse {
+    let bridge = match event_loop.bridge() {
+        Ok(bridge) => bridge,
+        Err(error) => return handle_python_error(state, error, &request).await,
+    };
+    let runtime = Handle::current();
+    let request = Arc::new(request);
+    let call_request = Arc::clone(&request);
+    let call_state = Arc::clone(state);
+    let converter_loop = Arc::downgrade(event_loop);
+    let status = state.routes[route_index].spec.status_code;
+    let result = bridge
+        .call(
+            move |py| {
+                let route = &call_state.routes[route_index];
+                let awaitable = call_handler(py, route, &call_request, Some(py.None()))
+                    .map_err(|error| match error {
+                        CallError::Python(error) => error,
+                        CallError::Validation(failure) => PyRuntimeError::new_err(failure.msg),
+                    })?
+                    .into_bound(py);
+                let event_loop = call_state.event_loop.as_ref().expect("queued request loop");
+                let loop_obj = event_loop.loop_obj.bind(py);
+                if !loop_obj
+                    .call_method0(pyo3::intern!(py, "get_task_factory"))?
+                    .is_none()
+                {
+                    return loop_obj.call_method1(pyo3::intern!(py, "create_task"), (awaitable,));
+                }
+                Ok(awaitable)
+            },
+            move |value| {
+                let py = value.py();
+                let _runtime = runtime.enter();
+                Ok(serialize_result(
+                    py,
+                    value.unbind(),
+                    status,
+                    converter_loop.upgrade().as_ref(),
+                ))
+            },
+        )
+        .detached()
+        .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => handle_python_error(state, error, &request).await,
     }
 }
 
