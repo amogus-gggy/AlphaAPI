@@ -195,3 +195,7 @@ Each result is the median of two 50,000-request runs with zero errors.
 | --- | ---: | ---: | ---: |
 | Sync JSON | 15,505 | 15,775 | 16,384 |
 | Async JSON with rsloop | 21,406 | 22,112 | 22,037 |
+
+In a paired descriptor probe, both modes reached 65,536 descriptors and
+recovered. At that limit, process RSS was 1,271,844 KiB with automatic protocol
+detection and 1,530,960 KiB with HTTP/1 only.
