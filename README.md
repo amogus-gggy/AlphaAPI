@@ -576,6 +576,23 @@ The [PGO build guide](benchmarks/pgo.md) trains a Rust release build with HTTP
 traffic across sync, async, and suspending views, then builds an optimized
 wheel from the collected profile.
 
+### One connection per request
+
+The [Linux connection benchmark](benchmarks/connections.md) pins AlphaAPI to
+one CPU and opens a fresh TCP connection for every request. It also includes a
+separate probe for the server's open-file limit.
+
+With one HTTP worker on Linux, AlphaAPI tries io_uring for TCP accepts, reads,
+and writes. It uses Tokio's readiness-based transport if the kernel cannot
+create the ring. To require io_uring for a run, use the following command.
+
+```bash
+ALPHAAPI_TRANSPORT=uring alphaapi runserver project.app:app --workers 1
+```
+
+Linux multi-worker runs use Tokio. The Python event-loop backend is selected
+independently with `--loop`.
+
 ## Documentation
 
 The documentation site is built with [MkDocs Material](https://squidfunk.github.io/mkdocs-material/)

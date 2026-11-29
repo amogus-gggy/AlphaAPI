@@ -141,7 +141,22 @@ fn write_json_string(out: &mut Vec<u8>, value: &str) {
     let bytes = value.as_bytes();
     let mut start = 0;
 
-    for (index, &byte) in bytes.iter().enumerate() {
+    // Skip the clean prefix a word at a time. The scalar loop handles the
+    // remaining bytes once it encounters a block that needs escaping.
+    fn has_zero_byte(word: u64) -> bool {
+        (word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080) != 0
+    }
+    let prefix = bytes
+        .chunks_exact(8)
+        .position(|block| {
+            let word = u64::from_ne_bytes(block.try_into().unwrap());
+            has_zero_byte(word & 0xe0e0_e0e0_e0e0_e0e0)
+                || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8]))
+                || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8]))
+        })
+        .map_or(bytes.len() / 8 * 8, |index| index * 8);
+
+    for (index, &byte) in (prefix..).zip(&bytes[prefix..]) {
         let escape: Option<&[u8]> = match byte {
             b'"' => Some(b"\\\""),
             b'\\' => Some(b"\\\\"),
@@ -238,5 +253,17 @@ mod tests {
         let mut out = Vec::new();
         write_json_string(&mut out, "a\"b\\c\n\t\u{1}");
         assert_eq!(out, b"\"a\\\"b\\\\c\\n\\t\\u0001\"");
+    }
+
+    #[test]
+    fn json_word_scans_match_scalar_encoding() {
+        for prefix in 0..8 {
+            for value in (0..=255).map(char::from).chain(['\u{20ac}', '\u{1f680}']) {
+                let input = format!("{}{value}long utf-8 suffix", "a".repeat(prefix));
+                let mut out = Vec::new();
+                write_json_string(&mut out, &input);
+                assert_eq!(out, serde_json::to_vec(&input).unwrap());
+            }
+        }
     }
 }

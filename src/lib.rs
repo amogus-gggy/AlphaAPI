@@ -2,6 +2,8 @@ mod app;
 mod request;
 mod response;
 mod spec;
+#[cfg(target_os = "linux")]
+mod uring;
 mod util;
 
 use pyo3::prelude::*;

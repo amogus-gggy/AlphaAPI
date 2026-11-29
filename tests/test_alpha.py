@@ -671,3 +671,17 @@ def test_body_limit(start_server):
     status, _, body = server.request("POST", "/x/", body=b"x" * 2048)
     assert status == 413
     assert json.loads(body)["detail"] == "Request body too large"
+
+
+def test_large_headers_and_body_on_single_worker(start_server):
+    def echo(request):
+        assert request.headers["x-marker"] == marker
+        return HttpResponse(request.body)
+
+    marker = "x" * 3072
+    payload = bytes(range(256)) * 128
+    app = Application(urlpatterns=[path("echo/", echo)])
+    server = start_server(app, workers=1)
+    status, _, body = server.request("POST", "/echo/", payload, {"X-Marker": marker})
+    assert status == 200
+    assert body == payload

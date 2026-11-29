@@ -376,7 +376,8 @@ struct ServerState {
     access_log: bool,
     event_loop: Option<Arc<PyLoop>>,
     config: ServerConfig,
-    semaphore: Option<Arc<Semaphore>>,
+    semaphore: Option<Semaphore>,
+    security_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 #[pyclass(module = "alphaapi._core")]
@@ -631,7 +632,8 @@ impl AppCore {
             semaphore: config
                 .max_concurrent_requests
                 .filter(|limit| *limit > 0)
-                .map(|limit| Arc::new(Semaphore::new(limit))),
+                .map(Semaphore::new),
+            security_headers: security_headers(&config),
             config,
         });
 
@@ -646,22 +648,9 @@ impl AppCore {
                 .max(1)
         });
 
-        let mut runtime = if worker_threads <= 1 {
-            // Keep accept and connection I/O on the same worker.
-            tokio::runtime::Builder::new_current_thread()
-        } else {
-            let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder.worker_threads(worker_threads);
-            builder
-        };
-        let runtime = runtime
-            .enable_all()
-            .build()
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-
         let shutdown = self.shutdown.clone();
         let address = format!("{host}:{port}");
-        let run_server = move || runtime.block_on(serve(state, shutdown, address));
+        let run_server = move || run_http(state, shutdown, address, worker_threads);
         let server_result = py.detach(|| {
             if worker_threads > 1 {
                 return run_server();
@@ -688,112 +677,316 @@ impl AppCore {
 // Server
 // ---------------------------------------------------------------------------
 
-async fn serve(
+#[cfg(target_os = "linux")]
+async fn bind_listener(address: &str) -> std::io::Result<(TcpListener, bool)> {
+    use std::os::fd::AsRawFd;
+    use tokio::net::TcpSocket;
+
+    let mut last_error = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "could not resolve to any address",
+    );
+    for address in tokio::net::lookup_host(address).await? {
+        let bind = || {
+            let socket = if address.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            socket.set_reuseaddr(true)?;
+            socket.bind(address)?;
+            let set_tcp_option = |option: libc::c_int| {
+                let enabled: libc::c_int = 1;
+                // SAFETY: the live TCP socket and the integer option value are
+                // valid for the length passed to setsockopt.
+                unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        option,
+                        (&raw const enabled).cast(),
+                        std::mem::size_of_val(&enabled) as libc::socklen_t,
+                    ) == 0
+                }
+            };
+            // Linux inherits TCP_NODELAY on accepted sockets. Deferred accept
+            // lets the first request bytes arrive before waking the server.
+            let nodelay = set_tcp_option(libc::TCP_NODELAY);
+            set_tcp_option(libc::TCP_DEFER_ACCEPT);
+            socket.listen(4096).map(|listener| (listener, nodelay))
+        };
+        match bind() {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn bind_listener(address: &str) -> std::io::Result<(TcpListener, bool)> {
+    TcpListener::bind(address)
+        .await
+        .map(|listener| (listener, false))
+}
+
+fn run_http(
     state: Arc<ServerState>,
     shutdown: Arc<Notify>,
     address: String,
+    workers: usize,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(&address).await?;
-    println!("AlphaAPI running on http://{address}");
-
-    loop {
-        tokio::select! {
-            _ = shutdown.notified() => break,
-            signal = tokio::signal::ctrl_c() => {
-                let _ = signal;
-                break;
+    #[cfg(target_os = "linux")]
+    {
+        let transport = std::env::var("ALPHAAPI_TRANSPORT").unwrap_or_else(|_| "auto".into());
+        match transport.as_str() {
+            "auto" | "tokio" => {}
+            "uring" if workers == 1 => {}
+            "uring" => return Err(std::io::Error::other("io_uring requires one HTTP worker")),
+            _ => {
+                return Err(std::io::Error::other(
+                    "ALPHAAPI_TRANSPORT must be auto, tokio, or uring",
+                ))
             }
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(value) => value,
-                    Err(_) => continue,
-                };
-                // Latency matters more than packet efficiency for API traffic.
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let state = state.clone();
-                let client = peer.ip();
-
-                tokio::spawn(async move {
-                    let builder_state = state.clone();
-                    let service = service_fn(move |request: HyperRequest<Incoming>| {
-                        let state = state.clone();
-                        async move {
-                            let permit = if let Some(semaphore) = &state.semaphore {
-                                match semaphore.clone().try_acquire_owned() {
-                                    Ok(permit) => Some(permit),
-                                    Err(_) => {
-                                        let mut built = BuiltResponse::static_json(
-                                            StatusCode::SERVICE_UNAVAILABLE,
-                                            SERVICE_UNAVAILABLE_BODY,
-                                        );
-                                        apply_security_headers(&mut built, &state.config);
-                                        return Ok::<_, Infallible>(built.into_hyper(false));
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let _permit = permit;
-
-                            let future = handle_request(request, state.clone(), client);
-                            let response = if let Some(timeout) = state.config.request_timeout {
-                                match tokio::time::timeout(timeout, future).await {
-                                    Ok(response) => response,
-                                    Err(_) => {
-                                        let mut built = BuiltResponse::static_json(
-                                            StatusCode::GATEWAY_TIMEOUT,
-                                            GATEWAY_TIMEOUT_BODY,
-                                        );
-                                        apply_security_headers(&mut built, &state.config);
-                                        built.into_hyper(false)
-                                    }
-                                }
-                            } else {
-                                future.await
-                            };
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-                    // Detect HTTP/1 vs HTTP/2 (cleartext, prior knowledge)
-                    // from the first bytes on the connection. TLS is expected
-                    // to be terminated by a reverse proxy.
-                    let mut builder = auto::Builder::new(TokioExecutor::new());
-                    builder
-                        .http1()
-                        .keep_alive(true)
-                        .pipeline_flush(true);
-                    {
-                        let mut http2 = builder.http2();
-                        if let Some(value) =
-                            builder_state.config.http2_max_concurrent_streams
-                        {
-                            http2.max_concurrent_streams(value);
-                        }
-                        if let Some(value) =
-                            builder_state.config.http2_initial_window_size
-                        {
-                            http2.initial_stream_window_size(value);
-                            http2.initial_connection_window_size(value);
-                        }
-                        if let Some(value) =
-                            builder_state.config.http2_keep_alive_interval
-                        {
-                            http2.keep_alive_interval(value);
-                        }
-                        if let Some(value) =
-                            builder_state.config.http2_keep_alive_timeout
-                        {
-                            http2.keep_alive_timeout(value);
-                        }
-                    }
-                    let _ = builder.serve_connection(io, service).await;
-                });
+        }
+        if workers == 1 && transport != "tokio" {
+            match crate::uring::runtime() {
+                Ok(runtime) => return runtime.block_on(serve_uring(state, shutdown, address)),
+                Err(_) if transport == "auto" => {}
+                Err(error) => return Err(error),
             }
         }
     }
 
+    let mut runtime = if workers <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
+    };
+    runtime
+        .enable_all()
+        .build()?
+        .block_on(serve_tokio(state, shutdown, address))
+}
+
+fn connection_builder<E>(executor: E, config: &ServerConfig) -> auto::Builder<E> {
+    let mut builder = auto::Builder::new(executor);
+    builder.http1().keep_alive(true).pipeline_flush(true);
+    let mut http2 = builder.http2();
+    if let Some(value) = config.http2_max_concurrent_streams {
+        http2.max_concurrent_streams(value);
+    }
+    if let Some(value) = config.http2_initial_window_size {
+        http2.initial_stream_window_size(value);
+        http2.initial_connection_window_size(value);
+    }
+    if let Some(value) = config.http2_keep_alive_interval {
+        http2.keep_alive_interval(value);
+    }
+    if let Some(value) = config.http2_keep_alive_timeout {
+        http2.keep_alive_timeout(value);
+    }
+    builder
+}
+
+async fn serve_tokio(
+    state: Arc<ServerState>,
+    shutdown: Arc<Notify>,
+    address: String,
+) -> std::io::Result<()> {
+    let (listener, inherits_nodelay) = bind_listener(&address).await?;
+    let builder = Arc::new(connection_builder(TokioExecutor::new(), &state.config));
+    println!("AlphaAPI running on http://{address} (Tokio)");
+    accept_connections(
+        &shutdown,
+        || listener.accept(),
+        move |stream, client| {
+            if !inherits_nodelay {
+                let _ = stream.set_nodelay(true);
+            }
+            let builder = builder.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let service =
+                    service_fn(move |request| serve_request(request, state.clone(), client));
+                let _ = builder
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        },
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct UringExecutor;
+
+#[cfg(target_os = "linux")]
+impl<F: std::future::Future + 'static> hyper::rt::Executor<F> for UringExecutor
+where
+    F::Output: 'static,
+{
+    fn execute(&self, future: F) {
+        tokio_uring::spawn(future);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn serve_uring(
+    state: Arc<ServerState>,
+    shutdown: Arc<Notify>,
+    address: String,
+) -> std::io::Result<()> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::os::fd::AsRawFd;
+    use std::rc::Rc;
+
+    let accept_depth = match std::env::var("ALPHAAPI_URING_ACCEPT_DEPTH") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|depth| (1..=1024).contains(depth))
+            .ok_or_else(|| {
+                std::io::Error::other("ALPHAAPI_URING_ACCEPT_DEPTH must be between 1 and 1024")
+            })?,
+        Err(std::env::VarError::NotPresent) => 32,
+        Err(error) => return Err(std::io::Error::other(error)),
+    };
+    let (listener, inherits_nodelay) = bind_listener(&address).await?;
+    let listener = listener.into_std()?;
+    listener.set_nonblocking(false)?;
+    let listener = tokio_uring::net::TcpListener::from_std(listener);
+    let builder = Rc::new(connection_builder(UringExecutor, &state.config));
+    let mut accepts = FuturesUnordered::new();
+    for _ in 0..accept_depth {
+        accepts.push(listener.accept());
+    }
+    let interrupt = tokio::signal::ctrl_c();
+    let stopped = shutdown.notified();
+    tokio::pin!(interrupt, stopped);
+    println!("AlphaAPI running on http://{address} (io_uring)");
+    let mut retry = None;
+
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            _ = &mut interrupt => break,
+            _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                retry = None;
+                while accepts.len() < accept_depth {
+                    accepts.push(listener.accept());
+                }
+                continue;
+            }
+            Some(accepted) = accepts.next() => accepted,
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                if !inherits_nodelay {
+                    let _ = stream.set_nodelay(true);
+                }
+                let client = peer.ip();
+                let builder = builder.clone();
+                let state = state.clone();
+                tokio_uring::spawn(async move {
+                    let service =
+                        service_fn(move |request| serve_request(request, state.clone(), client));
+                    let io = TokioIo::new(crate::uring::Stream::new(stream));
+                    let _ = builder.serve_connection(io, service).await;
+                });
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => {
+                // Drain already submitted accepts during a single retry window.
+                retry
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(10));
+            }
+        }
+        if retry.is_none() {
+            accepts.push(listener.accept());
+        }
+    }
+
+    // Stop listening and collect accept completions before dropping the ring.
+    // SAFETY: the listener owns this live socket for the entire call.
+    if unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD) } == 0 {
+        while accepts.next().await.is_some() {}
+    }
     Ok(())
+}
+
+async fn accept_connections<I, F>(
+    shutdown: &Notify,
+    accept: impl Fn() -> F,
+    spawn: impl Fn(I, IpAddr),
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<(I, std::net::SocketAddr)>>,
+{
+    let interrupt = tokio::signal::ctrl_c();
+    let stopped = shutdown.notified();
+    tokio::pin!(interrupt, stopped);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            _ = &mut interrupt => break,
+            accepted = accept() => match accepted {
+                Ok((stream, peer)) => spawn(stream, peer.ip()),
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => {}
+                Err(_) => {
+                    // A readable listener can repeatedly fail accept when out of descriptors.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn serve_request(
+    request: HyperRequest<Incoming>,
+    state: Arc<ServerState>,
+    client: IpAddr,
+) -> Result<HyperResponse<ResponseBody>, Infallible> {
+    let _permit = if let Some(semaphore) = &state.semaphore {
+        match semaphore.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return Ok(BuiltResponse::static_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    SERVICE_UNAVAILABLE_BODY,
+                )
+                .into_hyper(false, &state.security_headers))
+            }
+        }
+    } else {
+        None
+    };
+
+    let future = handle_request(request, &state, client);
+    let response = if let Some(timeout) = state.config.request_timeout {
+        match tokio::time::timeout(timeout, future).await {
+            Ok(response) => response,
+            Err(_) => BuiltResponse::static_json(StatusCode::GATEWAY_TIMEOUT, GATEWAY_TIMEOUT_BODY)
+                .into_hyper(false, &state.security_headers),
+        }
+    } else {
+        future.await
+    };
+    Ok(response)
 }
 
 struct ChannelBody {
@@ -855,7 +1048,7 @@ impl hyper::body::Body for ResponseBody {
 
 async fn handle_request(
     request: HyperRequest<Incoming>,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     client: IpAddr,
 ) -> HyperResponse<ResponseBody> {
     let is_head = request.method() == Method::HEAD;
@@ -867,12 +1060,9 @@ async fn handle_request(
         )
     });
 
-    // All response paths (including host rejection, 404/405/OPTIONS and
-    // timeouts handled by the caller) go through ``apply_security_headers``.
-    let mut built = route_request(request, state.clone(), client).await;
-    apply_security_headers(&mut built, &state.config);
+    let built = route_request(request, state, client).await;
     let status = built.status;
-    let response = built.into_hyper(is_head);
+    let response = built.into_hyper(is_head, &state.security_headers);
 
     if let Some((started, method, path)) = log {
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -893,7 +1083,7 @@ async fn handle_request(
 
 async fn route_request(
     request: HyperRequest<Incoming>,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     client: IpAddr,
 ) -> BuiltResponse {
     let (parts, incoming) = request.into_parts();
@@ -1098,20 +1288,33 @@ fn effective_client(
     hops.first().copied().unwrap_or(client)
 }
 
-fn apply_security_headers(response: &mut BuiltResponse, config: &ServerConfig) {
+fn security_headers(config: &ServerConfig) -> Vec<(HeaderName, HeaderValue)> {
     if !config.security_headers {
-        return;
+        return Vec::new();
     }
-    response.add_header_if_missing("x-content-type-options", "nosniff");
-    response.add_header_if_missing("x-frame-options", &config.x_frame_options);
-    response.add_header_if_missing("referrer-policy", &config.referrer_policy);
+    let mut headers: Vec<_> = [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", config.x_frame_options.as_str()),
+        ("referrer-policy", config.referrer_policy.as_str()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        HeaderValue::from_str(value)
+            .ok()
+            .map(|value| (HeaderName::from_static(name), value))
+    })
+    .collect();
     if config.hsts_seconds > 0 {
         let mut value = format!("max-age={}", config.hsts_seconds);
         if config.hsts_include_subdomains {
             value.push_str("; includeSubDomains");
         }
-        response.add_header_if_missing("strict-transport-security", &value);
+        headers.push((
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_str(&value).expect("HSTS value uses only ASCII"),
+        ));
     }
+    headers
 }
 
 fn escape_log(value: &str) -> String {
@@ -1313,7 +1516,7 @@ impl From<PyErr> for CallError {
 
 #[allow(clippy::result_large_err)]
 async fn dispatch(
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     route_index: usize,
     request: RequestData,
 ) -> BuiltResponse {
@@ -1334,7 +1537,7 @@ async fn dispatch(
 
         return match handle {
             Ok(Ok(response)) => response,
-            Ok(Err((error, request))) => handle_python_error(&state, error, &request).await,
+            Ok(Err((error, request))) => handle_python_error(state, error, &request).await,
             Err(error) => {
                 eprintln!("handler task failed: {error}");
                 BuiltResponse::static_json(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
@@ -1345,7 +1548,7 @@ async fn dispatch(
     // Run short synchronous handlers directly on the current worker.  The GIL
     // serializes Python execution anyway, so a thread-pool round-trip only adds
     // latency unless the application opts into offloading.
-    dispatch_sync(&state, route_index, &request).await
+    dispatch_sync(state, route_index, &request).await
 }
 
 async fn dispatch_sync(
@@ -1378,7 +1581,7 @@ fn call_sync_handler(
 }
 
 async fn dispatch_async(
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
     route_index: usize,
     request: RequestData,
 ) -> BuiltResponse {
@@ -1399,21 +1602,21 @@ async fn dispatch_async(
     {
         // These wrappers can be called without running user code during
         // parameter binding. Queue the request before acquiring the GIL.
-        return dispatch_pyaio(&state, event_loop, route_index, request).await;
+        return dispatch_pyaio(state, event_loop, route_index, request).await;
     }
     let response = match Python::attach(|py| event_loop.dispatch_response(py, route, &request)) {
         Ok(future) => future,
         Err(CallError::Validation(failure)) => return validation_response(failure),
-        Err(CallError::Python(error)) => return handle_python_error(&state, error, &request).await,
+        Err(CallError::Python(error)) => return handle_python_error(state, error, &request).await,
     };
 
     // The asyncio thread converts the result before waking Tokio.
     match response.await {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => handle_python_error(&state, error, &request).await,
+        Ok(Err(error)) => handle_python_error(state, error, &request).await,
         Err(_) => {
             handle_python_error(
-                &state,
+                state,
                 PyRuntimeError::new_err("async response task did not complete"),
                 &request,
             )
@@ -2194,17 +2397,11 @@ impl BuiltResponse {
         self
     }
 
-    fn add_header_if_missing(&mut self, key: &str, value: &str) {
-        if !self
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(key))
-        {
-            self.headers.push((key.to_string(), value.to_string()));
-        }
-    }
-
-    fn into_hyper(self, head: bool) -> HyperResponse<ResponseBody> {
+    fn into_hyper(
+        self,
+        head: bool,
+        security_headers: &[(HeaderName, HeaderValue)],
+    ) -> HyperResponse<ResponseBody> {
         let status = self.status;
         let no_body = status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED;
         let full_length = if self.stream.is_none() && !no_body {
@@ -2231,6 +2428,16 @@ impl BuiltResponse {
                 HeaderValue::from_str(value),
             ) {
                 headers.append(name, value);
+            }
+        }
+
+        for (name, value) in security_headers {
+            if !self
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(name.as_str()))
+            {
+                headers.insert(name.clone(), value.clone());
             }
         }
 
