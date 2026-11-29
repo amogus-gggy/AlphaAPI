@@ -264,6 +264,7 @@ struct ServerConfig {
     request_timeout: Option<Duration>,
     max_concurrent_requests: Option<usize>,
     offload_sync_views: bool,
+    http2_enabled: bool,
     http2_max_concurrent_streams: Option<u32>,
     http2_initial_window_size: Option<u32>,
     http2_keep_alive_interval: Option<Duration>,
@@ -286,6 +287,7 @@ impl Default for ServerConfig {
             request_timeout: None,
             max_concurrent_requests: None,
             offload_sync_views: false,
+            http2_enabled: true,
             http2_max_concurrent_streams: None,
             http2_initial_window_size: None,
             http2_keep_alive_interval: None,
@@ -354,6 +356,7 @@ impl ServerConfig {
                 .map(Duration::from_secs_f64),
             max_concurrent_requests: config_int::<usize>(dict, "max_concurrent_requests")?,
             offload_sync_views: config_bool(dict, "offload_sync_views", false)?,
+            http2_enabled: config_bool(dict, "http2_enabled", true)?,
             http2_max_concurrent_streams: config_int::<u32>(dict, "http2_max_concurrent_streams")?,
             http2_initial_window_size: config_int::<u32>(dict, "http2_initial_window_size")?,
             http2_keep_alive_interval: keep_alive_interval
@@ -774,6 +777,9 @@ fn run_http(
 fn connection_builder<E>(executor: E, config: &ServerConfig) -> auto::Builder<E> {
     let mut builder = auto::Builder::new(executor);
     builder.http1().keep_alive(true).pipeline_flush(true);
+    if !config.http2_enabled {
+        return builder.http1_only();
+    }
     let mut http2 = builder.http2();
     if let Some(value) = config.http2_max_concurrent_streams {
         http2.max_concurrent_streams(value);
@@ -1167,7 +1173,7 @@ async fn route_request(
     let query_string = full_request.then(|| query.to_string());
     let query_map = needs_query.then(|| parse_query(query));
     let headers = if needs_headers {
-        Some(parts.headers)
+        Some(Arc::new(parts.headers))
     } else {
         None
     };
@@ -1437,7 +1443,7 @@ struct RequestData {
     path: Option<String>,
     query_string: Option<String>,
     client: Option<String>,
-    headers: Option<HeaderMap>,
+    headers: Option<Arc<HeaderMap>>,
     params: Vec<(String, String)>,
     query: Option<HashMap<String, Vec<String>>>,
     body: Bytes,

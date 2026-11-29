@@ -95,6 +95,10 @@ the setting.
 
 ### HTTP/2
 
+`HTTP2_ENABLED` defaults to `True`. Set it to `False` when all upstream
+clients use HTTP/1.1, such as when a reverse proxy terminates HTTP/2.
+AlphaAPI then skips HTTP protocol detection for new connections.
+
 All tuning values default to `None`, which keeps the server defaults.
 
 | Setting |

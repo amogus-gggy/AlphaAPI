@@ -619,6 +619,7 @@ class Application:
             "request_timeout": self.settings.REQUEST_TIMEOUT,
             "max_concurrent_requests": self.settings.MAX_CONCURRENT_REQUESTS,
             "offload_sync_views": bool(self.settings.OFFLOAD_SYNC_VIEWS),
+            "http2_enabled": bool(self.settings.HTTP2_ENABLED),
             "http2_max_concurrent_streams": self.settings.HTTP2_MAX_CONCURRENT_STREAMS,
             "http2_initial_window_size": self.settings.HTTP2_INITIAL_WINDOW_SIZE,
             "http2_keep_alive_interval": self.settings.HTTP2_KEEP_ALIVE_INTERVAL,

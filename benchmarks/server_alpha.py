@@ -44,7 +44,10 @@ urlpatterns = [
     path("/items/<int:item_id>", item_endpoint),
 ]
 
-app = Application(urlpatterns=urlpatterns)
+app = Application(
+    urlpatterns=urlpatterns,
+    settings_config={"HTTP2_ENABLED": os.environ.get("ALPHAAPI_BENCH_HTTP1") != "1"},
+)
 
 
 if __name__ == "__main__":

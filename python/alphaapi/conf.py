@@ -69,6 +69,7 @@ DEFAULTS: dict[str, Any] = {
     "MAX_CONCURRENT_REQUESTS": None,
     "OFFLOAD_SYNC_VIEWS": False,
     # HTTP/2 tuning
+    "HTTP2_ENABLED": True,
     "HTTP2_MAX_CONCURRENT_STREAMS": None,
     "HTTP2_INITIAL_WINDOW_SIZE": None,
     "HTTP2_KEEP_ALIVE_INTERVAL": None,

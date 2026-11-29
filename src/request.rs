@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method};
@@ -17,7 +18,7 @@ pub struct Request {
     pub path: String,
     pub query_string: String,
     pub client: Option<String>,
-    pub headers: HeaderMap,
+    pub headers: Arc<HeaderMap>,
     pub params: Vec<(String, String)>,
     pub query: HashMap<String, Vec<String>>,
     /// The raw body is stored as reference-counted `Bytes` so that cloning it
@@ -32,7 +33,7 @@ impl Request {
         path: String,
         query_string: String,
         client: Option<String>,
-        headers: HeaderMap,
+        headers: Arc<HeaderMap>,
         params: Vec<(String, String)>,
         query: HashMap<String, Vec<String>>,
         raw_body: Bytes,
@@ -77,7 +78,13 @@ impl Request {
     #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
-        for (name, value) in &self.headers {
+        if self.headers.len() == self.headers.keys_len() {
+            for (name, value) in self.headers.iter() {
+                dict.set_item(name.as_str(), value.to_str().unwrap_or(""))?;
+            }
+            return Ok(dict);
+        }
+        for (name, value) in self.headers.iter() {
             let key = name.as_str();
             let value = value.to_str().unwrap_or("");
             match dict.get_item(key)? {

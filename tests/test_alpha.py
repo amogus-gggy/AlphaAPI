@@ -673,15 +673,38 @@ def test_body_limit(start_server):
     assert json.loads(body)["detail"] == "Request body too large"
 
 
-def test_large_headers_and_body_on_single_worker(start_server):
+@pytest.mark.parametrize("http2_enabled", [True, False])
+def test_large_headers_and_body_on_single_worker(start_server, http2_enabled):
     def echo(request):
         assert request.headers["x-marker"] == marker
         return HttpResponse(request.body)
 
     marker = "x" * 3072
     payload = bytes(range(256)) * 128
-    app = Application(urlpatterns=[path("echo/", echo)])
+    app = Application(
+        urlpatterns=[path("echo/", echo)], settings_config={"HTTP2_ENABLED": http2_enabled}
+    )
     server = start_server(app, workers=1)
     status, _, body = server.request("POST", "/echo/", payload, {"X-Marker": marker})
     assert status == 200
     assert body == payload
+
+
+def test_request_headers_preserve_repeated_values(start_server):
+    import http.client
+
+    def view(request):
+        return JsonResponse(dict(request.headers))
+
+    server = start_server(Application(urlpatterns=[path("echo/", view)]), workers=1)
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    try:
+        connection.putrequest("GET", "/echo/")
+        connection.putheader("X-Marker", "first")
+        connection.putheader("x-marker", "second")
+        connection.endheaders()
+        response = connection.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())["x-marker"] == "first, second"
+    finally:
+        connection.close()

@@ -179,3 +179,19 @@ requests succeeded.
 The serializer row measures Python calls to `alphaapi._core.dumps` over a
 document with both plain and escaped strings. Each result is the median of
 two runs of 400,000 calls pinned to one logical CPU.
+
+## Header sharing and HTTP/1-only mode
+
+The Rust dispatcher shares the parsed header map with the Python request.
+Unique request headers can be inserted directly into the Python dictionary.
+For HTTP/1-only deployments, `HTTP2_ENABLED = False` skips protocol detection.
+Set `ALPHAAPI_BENCH_HTTP1=1` in `server_alpha.py`'s environment to test it.
+
+The following results compare release wheels on one logical server CPU with
+io_uring, 512 concurrent clients, and a fresh TCP connection per request.
+Each result is the median of two 50,000-request runs with zero errors.
+
+| Handler | Baseline `032fcb2` req/s | Shared headers req/s | Shared headers and HTTP/1 only req/s |
+| --- | ---: | ---: | ---: |
+| Sync JSON | 15,505 | 15,775 | 16,384 |
+| Async JSON with rsloop | 21,406 | 22,112 | 22,037 |
