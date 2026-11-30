@@ -10,6 +10,8 @@ class Request:
     params: dict[str, str]
     query_params: dict[str, Any]
     body: bytes
+    @property
+    def jwt_claims(self) -> dict[str, Any] | None: ...
     def text(self) -> str: ...
     def json(self) -> Any: ...
     def header(self, name: str, default: Any = ...) -> Any: ...
@@ -36,6 +38,11 @@ class Response:
 
 def dumps(value: Any) -> bytes: ...
 
+class JwtPolicy:
+    def __init__(
+        self, secret: bytes, *, issuer: str | None = ..., audience: str | None = ...
+    ) -> None: ...
+
 class AppCore:
     def __init__(self) -> None: ...
     def add_route(
@@ -44,6 +51,8 @@ class AppCore:
         path: str,
         handler: Callable[..., Any],
         spec: dict[str, Any],
+        *,
+        jwt: JwtPolicy | None = ...,
     ) -> None: ...
     def add_exception_handler(
         self,

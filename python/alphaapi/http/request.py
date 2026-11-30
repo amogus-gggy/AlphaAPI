@@ -99,6 +99,11 @@ class HttpRequest:
         self._files_cache: dict[str, Any] | None = None
 
     @property
+    def jwt_claims(self) -> dict[str, Any] | None:
+        """Verified JWT claims for a protected route."""
+        return self._raw.jwt_claims
+
+    @property
     def META(self) -> dict[str, Any]:
         """CGI-style metadata, built on first access."""
         if self._meta_cache is None:

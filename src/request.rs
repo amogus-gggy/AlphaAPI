@@ -6,6 +6,8 @@ use http::{HeaderMap, Method};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use crate::jwt::Claims;
+
 /// The raw incoming HTTP request.
 ///
 /// Instances are created by the Rust core and passed to the Python routing
@@ -24,6 +26,7 @@ pub struct Request {
     /// The raw body is stored as reference-counted `Bytes` so that cloning it
     /// (e.g. for the injected request object) never copies the payload.
     pub raw_body: Bytes,
+    pub jwt_claims: Option<Arc<Claims>>,
 }
 
 impl Request {
@@ -37,6 +40,7 @@ impl Request {
         params: Vec<(String, String)>,
         query: HashMap<String, Vec<String>>,
         raw_body: Bytes,
+        jwt_claims: Option<Arc<Claims>>,
     ) -> Self {
         Self {
             method,
@@ -47,6 +51,7 @@ impl Request {
             params,
             query,
             raw_body,
+            jwt_claims,
         }
     }
 }
@@ -71,6 +76,14 @@ impl Request {
     #[getter]
     fn client(&self) -> Option<String> {
         self.client.clone()
+    }
+
+    #[getter]
+    fn jwt_claims(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match &self.jwt_claims {
+            Some(claims) => Ok(Some(pythonize::pythonize(py, claims.as_ref())?.unbind())),
+            None => Ok(None),
+        }
     }
 
     /// All request headers, with lowercase keys.  Repeated headers are joined

@@ -546,10 +546,11 @@ class Application:
         for pattern in self._resolved:
             handler, is_async, view = self._make_handler(pattern)
             spec = self._build_spec(pattern, is_async, view)
-            prepared.append((pattern, handler, spec))
-        for pattern, handler, spec in prepared:
+            jwt = getattr(view, "__alphaapi_jwt__", None)
+            prepared.append((pattern, handler, spec, jwt))
+        for pattern, handler, spec, jwt in prepared:
             for method in HTTP_METHODS:
-                self._core.add_route(method, pattern.router_path, handler, spec)
+                self._core.add_route(method, pattern.router_path, handler, spec, jwt=jwt)
         self._registered = True
 
     def _ensure_exception_handlers(self) -> None:

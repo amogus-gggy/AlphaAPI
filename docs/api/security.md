@@ -1,8 +1,41 @@
 # Security
 
 AlphaAPI ships host validation, security headers, HTTPS redirects, CORS, CSRF
-protection, and signed-cookie helpers. All of them are configured through
-settings and can be enabled per project.
+protection, signed-cookie helpers, and per-route JWT authentication.
+
+## JWT authentication
+
+Apply `@jwt_required` to a function view or a `View` subclass to require an
+`Authorization: Bearer <token>` header on every method routed to that view.
+
+```python
+import os
+
+from alphaapi import jwt_required, path
+
+
+@jwt_required(
+    secret=os.environ["API_JWT_SECRET"],
+    issuer="https://auth.example.com",
+    audience="accounts-api",
+)
+async def account(request):
+    return {"subject": request.jwt_claims["sub"]}
+
+
+urlpatterns = [path("account/", account)]
+```
+
+Use a randomly generated secret of at least 32 bytes, shared with the issuer.
+Rust verifies the HS256 signature, requires `exp`, and checks `nbf` when
+present. When configured, `issuer` and `audience` require matching claims.
+Tokens carrying `aud` require an explicit matching audience. Verified claims
+are available as `request.jwt_claims`. On public routes that property is
+`None`.
+
+Missing or invalid tokens receive `401 Unauthorized` with
+`WWW-Authenticate: Bearer` before Python middleware or the view runs. This
+also applies to OPTIONS requests dispatched to the decorated view.
 
 ## Allowed hosts
 

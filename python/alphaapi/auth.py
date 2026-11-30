@@ -8,10 +8,30 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
+from ._core import JwtPolicy
 from .conf import settings
 from .middleware import call_next
+
+_View = TypeVar("_View", bound=Callable[..., Any])
+
+
+def jwt_required(
+    *,
+    secret: str | bytes,
+    issuer: str | None = None,
+    audience: str | None = None,
+) -> Callable[[_View], _View]:
+    """Require a valid HS256 bearer token on routes that use the decorated view."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else secret
+    policy = JwtPolicy(key, issuer=issuer, audience=audience)
+
+    def decorate(view: _View) -> _View:
+        view.__alphaapi_jwt__ = policy  # type: ignore[attr-defined]
+        return view
+
+    return decorate
 
 
 class AnonymousUser:
@@ -96,6 +116,7 @@ __all__ = [
     "AnonymousUser",
     "SimpleUser",
     "AuthenticationMiddleware",
+    "jwt_required",
     "login",
     "logout",
 ]
