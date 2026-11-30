@@ -260,9 +260,9 @@ AlphaAPI resolves your URLconf at startup and sends a compact route table to the
 Rust core. At request time the Rust server:
 
 1. Parses and routes the request.
-2. Applies Django path converters.
+2. Verifies the bearer token on routes decorated with `@jwt_required`.
 3. Builds only the request fields your view declared.
-4. Calls the Python view.
+4. Dispatches to Python, where Django path converters run before the view.
 5. Encodes JSON responses in Rust when possible.
 
 Sync views without middleware run inline on the Tokio worker. Async views and

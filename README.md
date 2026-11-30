@@ -13,8 +13,9 @@ FastAPI compatibility layer**: the public API is its own.
 
 Built-in features include typed request binding, streaming and file responses,
 multipart uploads, security headers, CORS, CSRF, sessions, authentication
-resolvers, request IDs, Prometheus metrics, OpenAPI generation, static files,
-optional Jinja2 templates, a real-server test client, and CLI inspection tools.
+resolvers, native JWT authentication, request IDs, Prometheus metrics, OpenAPI
+generation, static files, optional Jinja2 templates, a real-server test client,
+and CLI inspection tools.
 
 > Status: early preview. The public API is intentionally small and may evolve.
 
@@ -212,7 +213,7 @@ full list):
 | `TEMPLATES_DIR`   | `None`         |
 | `ENABLE_OPENAPI`  | `False`        |
 | `TITLE`           | `"AlphaAPI"`   |
-| `VERSION`         | `"0.2.0b"`     |
+| `VERSION`         | `"0.3.0b"`     |
 
 ## URLs
 
@@ -417,6 +418,10 @@ AUTH_USER_RESOLVER = "project.auth.get_user"
 in the session, and `request.user` is populated by your resolver. Signed-cookie
 helpers (`dumps_signed` / `loads_signed`) use `SECRET_KEY`. See
 [security](docs/api/security.md) and [sessions](docs/api/sessions.md).
+
+Apply `@jwt_required` to require an HS256 bearer token on a route. Rust verifies
+the token before the request reaches Python middleware or the view.
+[JWT authentication](docs/api/security.md#jwt-authentication)
 
 ## Observability
 
@@ -635,10 +640,10 @@ streaming responses. See [testing](docs/api/testing.md).
 ## How it works
 
 The Python layer resolves URLconfs at startup and hands a compact route
-specification to the Rust core. At request time the Rust server parses and routes
-the request, converts typed path converters, builds the Python request object
-only when the view (or middleware) needs one, and calls the view. Response
-serialization for dict/list values also happens in Rust.
+specification to the Rust core. At request time Rust parses and routes the
+request, checks any route JWT policy, and builds the Python request object when
+needed. Django path converters run in Python before the view. Rust serializes
+dict and list responses.
 
 ### Hot-path design
 
@@ -650,8 +655,9 @@ serialization for dict/list values also happens in Rust.
   round-trip.
 - **Lazy request materialization.** Headers, query maps, path params and the
   full request object are only built when a route needs them.
-- **Rust path matching.** `matchit` handles routing; Django path converters are
-  translated to the Rust router's syntax once at startup.
+- **Rust path matching.** Exact paths and HTTP methods use hash maps.
+  `matchit` handles parameterized paths using the route syntax generated from
+  Django path converters at startup.
 - **Short path to Python.** Sync views without middleware run inline and
   serialize the response in the same GIL attachment. With one worker, Tokio
   accepts connections and handles their I/O on the same thread. Async views

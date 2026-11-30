@@ -34,8 +34,8 @@ source links, and docstrings stay in sync with the codebase.
 
 -   **[Middleware](middleware.md)** — the middleware protocol and base class.
 
--   **[Security](security.md)** — hosts, headers, proxy headers, CORS, CSRF, and
-    signed cookies.
+-   **[Security](security.md)** — hosts, headers, proxy headers, CORS, CSRF,
+    signed cookies, and per-route JWT authentication.
 
 -   **[Sessions and auth](sessions.md)** — cookie sessions, session stores, and
     pluggable authentication.

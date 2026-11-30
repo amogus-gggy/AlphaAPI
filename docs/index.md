@@ -102,13 +102,13 @@ curl http://127.0.0.1:8000/items/42/?q=hello
 | Feature | AlphaAPI |
 | --- | --- |
 | HTTP server | Rust + hyper, HTTP/1.1 and cleartext HTTP/2 |
-| Routing | Rust `matchit` router with Django path converters |
+| Routing | Rust hash maps for exact paths and HTTP methods, plus `matchit` for Django path converters |
 | Views | Sync and async functions and classes |
 | Typed binding | Query, header, path, and JSON body parameters with validation |
 | JSON | Rust serializer for dicts, lists, and built-in types |
 | Streaming | Incremental responses, SSE, and ranged file responses |
 | Uploads | Multipart forms and `UploadedFile` |
-| Security | Allowed hosts, security headers, CORS, CSRF, signed cookies |
+| Security | Allowed hosts, security headers, CORS, CSRF, signed cookies, and per-route JWT authentication |
 | Sessions | Cookie sessions and pluggable authentication resolvers |
 | Observability | Request IDs, Prometheus metrics, health checks, access logs |
 | Extras | OpenAPI/Swagger, static files, Jinja2 templates, test client |

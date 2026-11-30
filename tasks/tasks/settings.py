@@ -6,5 +6,5 @@ ROOT_URLCONF = "tasks.urls"
 INSTALLED_APPS: list[str] = []
 MIDDLEWARE: list[str] = []
 TITLE = "tasks"
-VERSION = "0.2.0b"
+VERSION = "0.3.0b"
 ACCESS_LOG = True
