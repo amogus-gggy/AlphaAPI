@@ -13,11 +13,27 @@ const BUFFER_SIZE: usize = 8192;
 const INITIAL_READ_SIZE: usize = 1024;
 const RING_ENTRIES: u32 = 2048;
 const READ_CACHE_SIZE: usize = 128;
+const WRITE_CACHE_SIZE: usize = 128;
 type ReadOperation = Pin<Box<dyn Future<Output = (io::Result<usize>, Vec<u8>)>>>;
 type WriteOperation = Pin<Box<dyn Future<Output = (io::Result<()>, Vec<u8>)>>>;
 
 thread_local! {
     static READ_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static WRITE_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_write_buffer() -> Vec<u8> {
+    WRITE_BUFFERS.with(|buffers| buffers.borrow_mut().pop().unwrap_or_default())
+}
+
+fn recycle_write_buffer(mut buffer: Vec<u8>) {
+    buffer.clear();
+    WRITE_BUFFERS.with(|buffers| {
+        let mut buffers = buffers.borrow_mut();
+        if buffers.len() < WRITE_CACHE_SIZE {
+            buffers.push(buffer);
+        }
+    });
 }
 
 pub(crate) fn runtime() -> io::Result<tokio_uring::Runtime> {
@@ -49,7 +65,6 @@ pub(crate) struct Stream {
     read_size: usize,
     eof: bool,
     write: Option<WriteOperation>,
-    write_buffer: Vec<u8>,
 }
 
 impl Stream {
@@ -62,7 +77,6 @@ impl Stream {
             read_size: INITIAL_READ_SIZE,
             eof: false,
             write: None,
-            write_buffer: Vec::new(),
         }
     }
 
@@ -123,7 +137,7 @@ impl AsyncWrite for Stream {
         ready!(self.as_mut().poll_flush(cx))?;
         let count = input.len().min(BUFFER_SIZE);
         if count != 0 {
-            let mut buffer = std::mem::take(&mut self.write_buffer);
+            let mut buffer = take_write_buffer();
             buffer.extend_from_slice(&input[..count]);
             self.queue_write(buffer);
         }
@@ -136,7 +150,7 @@ impl AsyncWrite for Stream {
         input: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         ready!(self.as_mut().poll_flush(cx))?;
-        let mut buffer = std::mem::take(&mut self.write_buffer);
+        let mut buffer = take_write_buffer();
         for slice in input {
             let count = slice.len().min(BUFFER_SIZE - buffer.len());
             buffer.extend_from_slice(&slice[..count]);
@@ -146,7 +160,7 @@ impl AsyncWrite for Stream {
         }
         let count = buffer.len();
         if count == 0 {
-            self.write_buffer = buffer;
+            recycle_write_buffer(buffer);
         } else {
             self.queue_write(buffer);
         }
@@ -159,10 +173,11 @@ impl AsyncWrite for Stream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(write) = self.write.as_mut() {
-            let (result, mut buffer) = ready!(write.as_mut().poll(cx));
+            let (result, buffer) = ready!(write.as_mut().poll(cx));
             self.write = None;
-            buffer.clear();
-            self.write_buffer = buffer;
+            // Idle connections need no write storage. Storage stays owned by
+            // the pending operation until the kernel has finished with it.
+            recycle_write_buffer(buffer);
             result?;
         }
         Poll::Ready(Ok(()))
