@@ -89,6 +89,9 @@ class View:
         view.__qualname__ = cls.__qualname__
         view.__doc__ = cls.__doc__
         view.__alphaapi_async__ = True  # type: ignore[attr-defined]
+        policy = getattr(cls, "__alphaapi_jwt__", None)
+        if policy is not None:
+            view.__alphaapi_jwt__ = policy  # type: ignore[attr-defined]
         return view
 
 

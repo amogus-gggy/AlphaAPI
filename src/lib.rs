@@ -1,4 +1,5 @@
 mod app;
+mod jwt;
 mod request;
 mod response;
 mod spec;
@@ -22,6 +23,7 @@ fn dumps(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<app::AppCore>()?;
+    module.add_class::<jwt::JwtPolicy>()?;
     module.add_class::<request::Request>()?;
     module.add_class::<response::Response>()?;
     module.add_function(wrap_pyfunction!(dumps, module)?)?;

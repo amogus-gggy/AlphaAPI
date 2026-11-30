@@ -26,6 +26,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
+use crate::jwt::{Claims, JwtPolicy};
 use crate::request::Request;
 use crate::response::Response;
 use crate::spec::{ParamKind, ParamSpec, RouteSpec, TypeKind};
@@ -33,6 +34,7 @@ use crate::util::json_bytes;
 
 const NOT_FOUND_BODY: &[u8] = b"{\"detail\":\"Not Found\"}";
 const METHOD_NOT_ALLOWED_BODY: &[u8] = b"{\"detail\":\"Method Not Allowed\"}";
+const UNAUTHORIZED_BODY: &[u8] = b"{\"detail\":\"Unauthorized\"}";
 const INTERNAL_ERROR_BODY: &[u8] = b"{\"detail\":\"Internal Server Error\"}";
 const PAYLOAD_TOO_LARGE_BODY: &[u8] = b"{\"detail\":\"Request body too large\"}";
 const BAD_REQUEST_BODY: &[u8] = b"{\"detail\":\"Bad Request\"}";
@@ -248,11 +250,12 @@ impl AsyncResponse {
 // ---------------------------------------------------------------------------
 
 struct RouteDef {
-    method: Method,
-    path: String,
     handler: Py<PyAny>,
     spec: RouteSpec,
+    jwt: Option<JwtPolicy>,
 }
+
+type RouteMethods = HashMap<Method, usize>;
 
 #[derive(Clone)]
 struct ServerConfig {
@@ -376,8 +379,8 @@ impl ServerConfig {
 
 struct ServerState {
     routes: Vec<RouteDef>,
-    paths: Vec<HashMap<Method, usize>>,
-    router: matchit::Router<usize>,
+    exact_paths: HashMap<String, RouteMethods>,
+    pattern_paths: matchit::Router<RouteMethods>,
     exception_handlers: Vec<(Py<PyAny>, Py<PyAny>)>,
     http_exception_type: Option<Py<PyAny>>,
     max_body_size: usize,
@@ -391,6 +394,7 @@ struct ServerState {
 #[pyclass(module = "alphaapi._core")]
 pub struct AppCore {
     routes: Vec<RouteDef>,
+    paths: HashMap<String, RouteMethods>,
     exception_handlers: Vec<(Py<PyAny>, Py<PyAny>)>,
     http_exception_type: Option<Py<PyAny>>,
     shutdown: Arc<Notify>,
@@ -404,6 +408,7 @@ impl AppCore {
     fn new() -> Self {
         Self {
             routes: Vec::new(),
+            paths: HashMap::new(),
             exception_handlers: Vec::new(),
             http_exception_type: None,
             shutdown: Arc::new(Notify::new()),
@@ -413,6 +418,7 @@ impl AppCore {
     }
 
     /// Register a handler for one HTTP method and path.
+    #[pyo3(signature = (method, path, handler, spec, *, jwt = None))]
     fn add_route(
         &mut self,
         py: Python<'_>,
@@ -420,24 +426,28 @@ impl AppCore {
         path: &str,
         handler: Py<PyAny>,
         spec: &Bound<'_, PyDict>,
+        jwt: Option<PyRef<'_, JwtPolicy>>,
     ) -> PyResult<()> {
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| PyValueError::new_err(format!("invalid HTTP method: {method}")))?;
         if self
-            .routes
-            .iter()
-            .any(|route| route.method == method && route.path == path)
+            .paths
+            .get(path)
+            .is_some_and(|methods| methods.contains_key(&method))
         {
             return Err(PyValueError::new_err(format!(
                 "duplicate route: {method} {path}"
             )));
         }
         let spec = RouteSpec::from_py(py, spec)?;
+        self.paths
+            .entry(path.to_owned())
+            .or_default()
+            .insert(method, self.routes.len());
         self.routes.push(RouteDef {
-            method,
-            path: path.to_string(),
             handler,
             spec,
+            jwt: jwt.as_deref().cloned(),
         });
         Ok(())
     }
@@ -549,28 +559,19 @@ impl AppCore {
         access_log: bool,
         config: ServerConfig,
     ) -> PyResult<()> {
-        // Build the matchit router.
-        let mut router: matchit::Router<usize> = matchit::Router::new();
-        let mut paths: Vec<HashMap<Method, usize>> = Vec::new();
-        let mut path_ids: HashMap<String, usize> = HashMap::new();
-
-        for (index, route) in self.routes.iter().enumerate() {
-            let path_id = match path_ids.get(&route.path) {
-                Some(id) => *id,
-                None => {
-                    let id = paths.len();
-                    router.insert(route.path.clone(), id).map_err(|error| {
-                        PyValueError::new_err(format!(
-                            "invalid route path {:?}: {error}",
-                            route.path
-                        ))
+        let mut exact_paths = HashMap::new();
+        let mut pattern_paths = matchit::Router::new();
+        for (path, methods) in &self.paths {
+            // Braces also cover escaped literals, which matchit decodes.
+            if path.contains(['{', '}']) {
+                pattern_paths
+                    .insert(path.clone(), methods.clone())
+                    .map_err(|error| {
+                        PyValueError::new_err(format!("invalid route path {path:?}: {error}"))
                     })?;
-                    paths.push(HashMap::new());
-                    path_ids.insert(route.path.clone(), id);
-                    id
-                }
-            };
-            paths[path_id].insert(route.method.clone(), index);
+            } else {
+                exact_paths.insert(path.clone(), methods.clone());
+            }
         }
 
         // The bridge is also used for streaming responses, async exception
@@ -587,9 +588,8 @@ impl AppCore {
             .routes
             .iter()
             .map(|route| RouteDef {
-                method: route.method.clone(),
-                path: route.path.clone(),
                 handler: route.handler.clone_ref(py),
+                jwt: route.jwt.clone(),
                 spec: RouteSpec {
                     params: route
                         .spec
@@ -630,8 +630,8 @@ impl AppCore {
 
         let state = Arc::new(ServerState {
             routes,
-            paths,
-            router,
+            exact_paths,
+            pattern_paths,
             exception_handlers,
             http_exception_type,
             max_body_size,
@@ -1117,15 +1117,13 @@ async fn route_request(
     );
 
     // Route first, so we know exactly which request data the handler needs.
-    let matched = match state.router.at(path) {
-        Ok(matched) => matched,
-        Err(_) => {
-            return BuiltResponse::static_json(StatusCode::NOT_FOUND, NOT_FOUND_BODY);
-        }
+    let (methods, path_params) = match state.exact_paths.get(path) {
+        Some(methods) => (methods, None),
+        None => match state.pattern_paths.at(path) {
+            Ok(matched) => (matched.value, Some(matched.params)),
+            Err(_) => return BuiltResponse::static_json(StatusCode::NOT_FOUND, NOT_FOUND_BODY),
+        },
     };
-    let path_id = *matched.value;
-
-    let methods = &state.paths[path_id];
 
     // Automatic OPTIONS response.
     if method == Method::OPTIONS && !methods.contains_key(&Method::OPTIONS) {
@@ -1142,7 +1140,19 @@ async fn route_request(
         None => return method_not_allowed(methods),
     };
 
-    let spec = &state.routes[route_index].spec;
+    let route = &state.routes[route_index];
+    let jwt_claims = if let Some(policy) = &route.jwt {
+        match policy.authenticate(&parts.headers) {
+            Some(claims) => Some(claims),
+            None => {
+                return BuiltResponse::static_json(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY)
+                    .with_header("www-authenticate", "Bearer".to_owned());
+            }
+        }
+    } else {
+        None
+    };
+    let spec = &route.spec;
     let has_handlers = !state.exception_handlers.is_empty();
     // A request object is needed if the handler declares one, or if a custom
     // exception handler might need to inspect it.
@@ -1151,15 +1161,15 @@ async fn route_request(
     let needs_query = full_request || spec.has_query_params;
     let needs_body = full_request || spec.has_body;
 
-    let params = if (spec.has_path_params || full_request) && !matched.params.is_empty() {
-        let mut params = Vec::with_capacity(matched.params.len());
-        for (key, value) in matched.params.iter() {
-            params.push((key.to_string(), value.to_string()));
-        }
-        params
-    } else {
-        Vec::new()
-    };
+    let params = path_params
+        .filter(|_| spec.has_path_params || full_request)
+        .map(|params| {
+            params
+                .iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Reject oversized payloads from Content-Length without reading a frame.
     // The same limit applies when discarding a body for a route that does not
@@ -1217,6 +1227,7 @@ async fn route_request(
         params,
         query: query_map,
         body,
+        jwt_claims: jwt_claims.filter(|_| full_request).map(Arc::new),
     };
 
     dispatch(state, route_index, request_data).await
@@ -1404,13 +1415,13 @@ async fn drain_body(mut body: Incoming, max_size: usize) {
     }
 }
 
-fn method_not_allowed(methods: &HashMap<Method, usize>) -> BuiltResponse {
+fn method_not_allowed(methods: &RouteMethods) -> BuiltResponse {
     let allow = allow_header(methods);
     BuiltResponse::static_json(StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_ALLOWED_BODY)
         .with_header("allow", allow)
 }
 
-fn allow_header(methods: &HashMap<Method, usize>) -> String {
+fn allow_header(methods: &RouteMethods) -> String {
     let mut names: Vec<&str> = methods.keys().map(|method| method.as_str()).collect();
     if methods.contains_key(&Method::GET) && !methods.contains_key(&Method::HEAD) {
         names.push("HEAD");
@@ -1452,6 +1463,7 @@ struct RequestData {
     params: Vec<(String, String)>,
     query: Option<HashMap<String, Vec<String>>>,
     body: Bytes,
+    jwt_claims: Option<Arc<Claims>>,
 }
 
 impl RequestData {
@@ -1465,6 +1477,7 @@ impl RequestData {
             self.params.clone(),
             self.query.clone().unwrap_or_default(),
             self.body.clone(),
+            self.jwt_claims.clone(),
         )
     }
 }

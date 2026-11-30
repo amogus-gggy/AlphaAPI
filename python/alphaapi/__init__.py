@@ -13,6 +13,7 @@ from .auth import (
     AnonymousUser,
     AuthenticationMiddleware,
     SimpleUser,
+    jwt_required,
     login,
     logout,
 )
@@ -145,6 +146,7 @@ __all__ = [
     "SessionStore",
     "MemorySessionStore",
     "AuthenticationMiddleware",
+    "jwt_required",
     "AnonymousUser",
     "SimpleUser",
     "login",
