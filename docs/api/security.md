@@ -26,7 +26,8 @@ async def account(request):
 urlpatterns = [path("account/", account)]
 ```
 
-Use a randomly generated secret of at least 32 bytes, shared with the issuer.
+AlphaAPI accepts any non-empty secret. For production, use a randomly
+generated secret of at least 32 bytes, shared with the issuer.
 Rust verifies the HS256 signature, requires `exp`, and checks `nbf` when
 present. When configured, `issuer` and `audience` require matching claims.
 Tokens carrying `aud` require an explicit matching audience. Verified claims

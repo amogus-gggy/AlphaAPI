@@ -25,10 +25,8 @@ impl JwtPolicy {
     #[new]
     #[pyo3(signature = (secret, *, issuer = None, audience = None))]
     fn new(secret: &[u8], issuer: Option<String>, audience: Option<String>) -> PyResult<Self> {
-        if secret.len() < 32 {
-            return Err(PyValueError::new_err(
-                "JWT secret must be at least 32 bytes for HS256",
-            ));
+        if secret.is_empty() {
+            return Err(PyValueError::new_err("JWT secret must not be empty"));
         }
         let mac =
             Hmac::new_from_slice(secret).map_err(|_| PyValueError::new_err("invalid HS256 key"))?;

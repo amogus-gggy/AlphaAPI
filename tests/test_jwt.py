@@ -87,11 +87,12 @@ def test_jwt_enforced_before_python_on_exact_and_parameterized_routes():
         assert client.get("/items/20/", headers=wrong_audience).status_code == 401
 
 
-def test_jwt_class_and_configuration():
-    with pytest.raises(ValueError, match="at least 32 bytes"):
-        jwt_required(secret="short")
+@pytest.mark.parametrize("secret", [KEY.decode(), "short", b"x"])
+def test_jwt_class_and_configuration(secret):
+    with pytest.raises(ValueError, match="must not be empty"):
+        jwt_required(secret="")
 
-    @jwt_required(secret=KEY.decode())
+    @jwt_required(secret=secret)
     class Protected(View):
         def get(self, request):
             return {"subject": request.jwt_claims["sub"]}
@@ -99,6 +100,7 @@ def test_jwt_class_and_configuration():
     app = Application(urlpatterns=[path("protected/", Protected)])
     with Client(app) as client:
         assert client.get("/protected/").status_code == 401
-        signed = token({"exp": int(time.time()) + 300, "sub": "user"})
+        key = secret.encode() if isinstance(secret, str) else secret
+        signed = token({"exp": int(time.time()) + 300, "sub": "user"}, key=key)
         response = client.get("/protected/", headers={"Authorization": f"Bearer {signed}"})
         assert response.json() == {"subject": "user"}
