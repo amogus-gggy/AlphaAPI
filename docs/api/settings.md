@@ -50,7 +50,7 @@ settings.configure(DEBUG=True, TITLE="Scratch")
 | `ACCESS_LOG` | `False` |
 | `ACCESS_LOG_JSON` | `False` |
 | `TITLE` | `"AlphaAPI"` |
-| `VERSION` | `"0.3.0b"` |
+| `VERSION` | `"0.3.1b"` |
 
 ### Proxy and security
 
