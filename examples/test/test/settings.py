@@ -6,5 +6,5 @@ ROOT_URLCONF = "test.urls"
 INSTALLED_APPS: list[str] = []
 MIDDLEWARE: list[str] = []
 TITLE = "test"
-VERSION = "0.3.0b"
+VERSION = "0.3.1b"
 ACCESS_LOG = True

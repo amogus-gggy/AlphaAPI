@@ -26,12 +26,10 @@ async def account(request):
 urlpatterns = [path("account/", account)]
 ```
 
-Use a randomly generated secret of at least 32 bytes, shared with the issuer.
-The API accepts secrets of 16 bytes or longer for compatibility with existing
-issuers. Rust verifies the HS256 signature, requires `exp`, and checks `nbf`
-when present. When configured, `issuer` and `audience` require matching claims.
-Use `missing_error` and `invalid_error` to customize the JSON error messages
-for absent credentials and rejected tokens.
+AlphaAPI accepts any non-empty secret. For production, use a randomly
+generated secret of at least 32 bytes, shared with the issuer.
+Rust verifies the HS256 signature, requires `exp`, and checks `nbf` when
+present. When configured, `issuer` and `audience` require matching claims.
 Tokens carrying `aud` require an explicit matching audience. Verified claims
 are available as `request.jwt_claims`. On public routes that property is
 `None`.

@@ -72,7 +72,8 @@ ROOT_URLCONF = "{name}.urls"
 INSTALLED_APPS: list[str] = []
 MIDDLEWARE: list[str] = []
 TITLE = "{name}"
-VERSION = "0.1.0"
+VERSION = "0.3.1b"
+ACCESS_LOG = True
 '''
 
 PROJECT_URLS = '''"""URLconf for the {name} project."""
