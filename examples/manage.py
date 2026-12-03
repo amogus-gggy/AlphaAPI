@@ -3,13 +3,11 @@
 
 Run from the ``examples`` directory:
 
-    python manage.py --port 8000
+    python manage.py runserver --port 8000
 """
 from __future__ import annotations
 
-import sys
-
-from alphaapi.cli import main
+from alphaapi.cli import manage
 
 if __name__ == "__main__":
-    main(["runserver", "project.app:app", *sys.argv[1:]])
+    manage("project.app:app")

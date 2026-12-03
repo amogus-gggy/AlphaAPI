@@ -104,3 +104,40 @@ def test_jwt_class_and_configuration(secret):
         signed = token({"exp": int(time.time()) + 300, "sub": "user"}, key=key)
         response = client.get("/protected/", headers={"Authorization": f"Bearer {signed}"})
         assert response.json() == {"subject": "user"}
+
+
+def test_challenge_secret_length_is_accepted():
+    key = b"twelve-dollar-challenge"
+
+    @jwt_required(secret=key)
+    def protected(request):
+        return {"subject": request.jwt_claims["sub"]}
+
+    app = Application(urlpatterns=[path("protected/", protected)])
+    signed = token({"exp": int(time.time()) + 300, "sub": "user"}, key=key)
+    with Client(app) as client:
+        response = client.get("/protected/", headers={"Authorization": f"Bearer {signed}"})
+    assert response.json() == {"subject": "user"}
+
+
+def test_custom_jwt_error_messages():
+    key = b"twelve-dollar-challenge"
+
+    @jwt_required(
+        secret=key,
+        missing_error="missing bearer token",
+        invalid_error="invalid or expired token",
+    )
+    def protected():
+        return {"ok": True}
+
+    app = Application(urlpatterns=[path("protected/", protected)])
+    with Client(app) as client:
+        missing = client.get("/protected/")
+        invalid = client.get("/protected/", headers={"Authorization": "Bearer broken"})
+    assert missing.status_code == 401
+    assert missing.json() == {"error": "missing bearer token"}
+    assert missing.headers["www-authenticate"] == "Bearer"
+    assert invalid.status_code == 401
+    assert invalid.json() == {"error": "invalid or expired token"}
+    assert invalid.headers["www-authenticate"] == "Bearer"

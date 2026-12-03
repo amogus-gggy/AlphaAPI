@@ -50,6 +50,7 @@ DEFAULTS: dict[str, Any] = {
     "MAX_BODY_SIZE": 16 * 1024 * 1024,
     "MAX_UPLOAD_SIZE": 16 * 1024 * 1024,
     "ACCESS_LOG": False,
+    "ACCESS_LOG_FORMAT": None,
     "ACCESS_LOG_JSON": False,
     "TITLE": "AlphaAPI",
     "VERSION": package_version(),

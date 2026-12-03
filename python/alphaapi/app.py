@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from . import _core
+from ._interpreter import InterpreterPool, check_python_workers
 from .apps import AppRegistry
 from .conf import ScopedSettings, Settings, settings
 from .exceptions import Http404, HTTPException, PermissionDenied
@@ -168,6 +169,7 @@ class Application:
         self._add_builtin_urls()
 
         self._core = _core.AppCore()
+        self._worker_core: _core.AppCore | None = None
         self._exception_handlers: dict[type[BaseException], Callable[..., Any]] = {}
         self._startup: list[Callable[..., Any]] = []
         self._shutdown: list[Callable[..., Any]] = []
@@ -301,7 +303,7 @@ class Application:
 
     def stop(self) -> None:
         """Ask a running server to shut down."""
-        self._core.stop()
+        (self._worker_core or self._core).stop()
 
     # -- request handling ---------------------------------------------------
 
@@ -553,6 +555,24 @@ class Application:
                 self._core.add_route(method, pattern.router_path, handler, spec, jwt=jwt)
         self._registered = True
 
+    def _register_worker_routes(self, core: _core.AppCore, pool: InterpreterPool) -> None:
+        for index, pattern in enumerate(self._resolved):
+            view = self._resolve_view(pattern.view)
+            spec = self._build_spec(pattern, True, view)
+            spec["completes_async_response"] = False
+            spec["cancel_on_drop"] = True
+            if not any(param["kind"] == "request" for param in spec["params"]):
+                spec["params"].insert(0, {
+                    "name": "request", "kind": "request", "type": "request", "positional": True,
+                })
+            # The worker receives all view arguments by name after Rust binding.
+            for param in spec["params"]:
+                param["positional"] = param["kind"] == "request"
+            jwt = getattr(view, "__alphaapi_jwt__", None)
+            handler = pool.handler(index)
+            for method in HTTP_METHODS:
+                core.add_route(method, pattern.router_path, handler, spec, jwt=jwt)
+
     def _ensure_exception_handlers(self) -> None:
         if self._handlers_registered:
             return
@@ -589,20 +609,67 @@ class Application:
         workers: int | None = None,
         max_body_size: int | None = None,
         access_log: bool | None = None,
+        access_log_format: str | None = None,
         event_loop: str | None = None,
+        python_workers: int = 0,
+        app_target: str | None = None,
     ) -> None:
         """Start the Rust server and block until shutdown.
 
         Pass ``event_loop`` to override the application's ``EVENT_LOOP`` setting.
         Supported values are ``asyncio``, ``rsloop``, ``uvloop``, and ``auto``.
+        Use ``access_log`` and ``access_log_format`` to override request logging
+        settings. Supported formats are ``text``, ``uvicorn``, and ``json``.
+        A positive ``python_workers`` starts isolated interpreters on CPython
+        3.12 or later and requires an importable ``app_target``.
         """
-        self._ensure_registered()
-        self._ensure_exception_handlers()
+        if python_workers < 0:
+            raise ValueError("python_workers must be non-negative")
+        options: dict[str, Any] = dict(
+            workers=workers, max_body_size=max_body_size, access_log=access_log,
+            access_log_format=access_log_format, event_loop=event_loop,
+        )
+        if python_workers == 0:
+            self._ensure_registered()
+            self._ensure_exception_handlers()
+            self._run_server(self._core, host, port, run_hooks=True, **options)
+            return
 
+        check_python_workers()
+        if not app_target or ":" not in app_target:
+            raise ValueError("Python workers require an importable app_target such as project.app:app")
+        self._ensure_resolved()
+        core = _core.AppCore()
+        pool = InterpreterPool(
+            python_workers, app_target, tuple(pattern.router_path for pattern in self._resolved),
+        )
+        try:
+            self._register_worker_routes(core, pool)
+            self._worker_core = core
+            self._run_server(core, host, port, run_hooks=False, **options)
+        finally:
+            self._worker_core = None
+            pool.close()
+
+    def _run_server(
+        self,
+        core: _core.AppCore,
+        host: str,
+        port: int,
+        *,
+        workers: int | None,
+        max_body_size: int | None,
+        access_log: bool | None,
+        access_log_format: str | None,
+        event_loop: str | None,
+        run_hooks: bool,
+    ) -> None:
         if max_body_size is None:
             max_body_size = int(self.settings.MAX_BODY_SIZE)
         if access_log is None:
             access_log = bool(self.settings.ACCESS_LOG)
+        if access_log_format is None:
+            access_log_format = self.settings.ACCESS_LOG_FORMAT
 
         config = {
             "allowed_hosts": [str(item) for item in self.settings.ALLOWED_HOSTS],
@@ -610,6 +677,7 @@ class Application:
             "trust_proxy_headers": bool(self.settings.TRUST_PROXY_HEADERS),
             "debug": bool(self.settings.DEBUG),
             "access_log_json": bool(self.settings.ACCESS_LOG_JSON),
+            "access_log_format": access_log_format,
             "security_headers": bool(self.settings.SECURITY_HEADERS),
             "hsts_seconds": int(self.settings.SECURE_HSTS_SECONDS or 0),
             "hsts_include_subdomains": bool(
@@ -640,7 +708,7 @@ class Application:
 
         def _serve() -> None:
             try:
-                self._core.run(
+                core.run(
                     host=host,
                     port=port,
                     workers=workers,
@@ -652,11 +720,12 @@ class Application:
                 failure.append(error)
 
         factory = _event_loop_factory(self.settings.EVENT_LOOP if event_loop is None else event_loop)
-        self._core.start_event_loop(factory)
+        core.start_event_loop(factory)
         previous_handler: Any = None
         handler_installed = False
         try:
-            self._run_lifecycle(self._startup)
+            if run_hooks:
+                self._run_lifecycle(self._startup)
             if threading.current_thread() is threading.main_thread():
 
                 def _on_sigint(signum: int, frame: Any) -> None:
@@ -676,7 +745,7 @@ class Application:
                 while worker.is_alive():
                     worker.join(0.1)
                     if interrupted[0]:
-                        self._core.stop()
+                        core.stop()
             else:
                 # Callers such as tests drive ``run`` from their own thread and
                 # keep control of signals themselves.
@@ -685,9 +754,10 @@ class Application:
             if handler_installed:
                 signal.signal(signal.SIGINT, previous_handler)
             try:
-                self._run_lifecycle(self._shutdown)
+                if run_hooks:
+                    self._run_lifecycle(self._shutdown)
             finally:
-                self._core.stop_event_loop()
+                core.stop_event_loop()
 
         if failure:
             raise failure[0]

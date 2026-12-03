@@ -7,7 +7,7 @@ import sys
 import time
 
 import pytest
-from alphaapi import cli
+from alphaapi import Application, ImcompatabilityError, cli
 from alphaapi.cli import main
 from alphaapi.scaffold import ScaffoldError, startapp, startproject
 
@@ -52,6 +52,14 @@ def test_cli_startproject_and_startapp(tmp_path):
     assert "The install worked successfully! Congratulations!" in page
     assert "AlphaAPI" in page
     assert "demo" in page
+    result = subprocess.run(
+        [sys.executable, "manage.py", "routes"],
+        cwd=target,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "index" in result.stdout
 
 
 def test_startproject_rejects_non_empty_destination(tmp_path):
@@ -91,6 +99,9 @@ def test_run_options_do_not_override_settings_defaults(monkeypatch):
     assert app.kwargs["event_loop"] == "uvloop"
     main(["runserver", "demo.app:app", "--loop", "rsloop"])
     assert app.kwargs["event_loop"] == "rsloop"
+    main(["runserver", "demo.app:app", "--no-access-log", "--access-log-format", "uvicorn"])
+    assert app.kwargs["access_log"] is False
+    assert app.kwargs["access_log_format"] == "uvicorn"
 
 
 def test_reload_command_omits_unset_options():
@@ -103,6 +114,16 @@ def test_reload_command_omits_unset_options():
     assert "--loop" not in command
     selected = parser.parse_args(["demo.app:app", "--loop", "auto"])
     assert cli._command(selected)[-2:] == ["--loop", "auto"]
+    selected = parser.parse_args(["demo.app:app", "--no-access-log", "--access-log-format", "json"])
+    assert cli._command(selected)[-3:] == ["--no-access-log", "--access-log-format", "json"]
+    selected = parser.parse_args(["demo.app:app", "--workers", "1", "--python-workers", "2"])
+    assert cli._command(selected)[-4:] == ["--workers", "1", "--python-workers", "2"]
+
+
+def test_worker_request_raises_incompatibility_on_older_python(monkeypatch):
+    monkeypatch.setattr(sys, "version_info", (3, 11))
+    with pytest.raises(ImcompatabilityError, match="CPython 3.12.*Try using multiple processes"):
+        Application().run(python_workers=2, app_target="demo.app:app")
 
 
 def _free_port() -> int:

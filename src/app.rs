@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as _, Frame, Incoming};
@@ -97,7 +97,11 @@ impl PyLoop {
         }))
     }
 
-    fn future<'py>(&self, awaitable: Bound<'py, PyAny>) -> PyResult<pyaio::CallFuture<Py<PyAny>>> {
+    fn future<'py>(
+        &self,
+        awaitable: Bound<'py, PyAny>,
+        cancel_on_drop: bool,
+    ) -> PyResult<pyaio::CallFuture<Py<PyAny>>> {
         let py = awaitable.py();
         let context = py
             .import("contextvars")?
@@ -105,19 +109,21 @@ impl PyLoop {
             .unbind();
         let ensure_future = self.ensure_future.clone_ref(py);
         let awaitable = awaitable.unbind();
-        Ok(self
-            .bridge()?
-            .call(
-                move |py| {
-                    // Keep asyncio's awaitable handling and the loop's task factory.
-                    context.bind(py).call_method1(
-                        pyo3::intern!(py, "run"),
-                        (ensure_future.bind(py), awaitable.bind(py)),
-                    )
-                },
-                |value| Ok(value.unbind()),
-            )
-            .detached())
+        let future = self.bridge()?.call(
+            move |py| {
+                // Keep asyncio's awaitable handling and the loop's task factory.
+                context.bind(py).call_method1(
+                    pyo3::intern!(py, "run"),
+                    (ensure_future.bind(py), awaitable.bind(py)),
+                )
+            },
+            |value| Ok(value.unbind()),
+        );
+        Ok(if cancel_on_drop {
+            future
+        } else {
+            future.detached()
+        })
     }
 
     fn bridge(&self) -> PyResult<&Arc<pyaio::Bridge>> {
@@ -257,13 +263,20 @@ struct RouteDef {
 
 type RouteMethods = HashMap<Method, usize>;
 
+#[derive(Clone, Copy)]
+enum AccessLogFormat {
+    Text,
+    Uvicorn,
+    Json,
+}
+
 #[derive(Clone)]
 struct ServerConfig {
     allowed_hosts: Vec<String>,
     trusted_proxies: Vec<String>,
     trust_proxy_headers: bool,
     debug: bool,
-    access_log_json: bool,
+    access_log_format: AccessLogFormat,
     security_headers: bool,
     hsts_seconds: u64,
     hsts_include_subdomains: bool,
@@ -286,7 +299,7 @@ impl Default for ServerConfig {
             trusted_proxies: Vec::new(),
             trust_proxy_headers: false,
             debug: false,
-            access_log_json: false,
+            access_log_format: AccessLogFormat::Text,
             security_headers: true,
             hsts_seconds: 0,
             hsts_include_subdomains: false,
@@ -347,13 +360,25 @@ impl ServerConfig {
         let timeout: Option<f64> = config_int(dict, "request_timeout")?;
         let keep_alive_interval: Option<f64> = config_int(dict, "http2_keep_alive_interval")?;
         let keep_alive_timeout: Option<f64> = config_int(dict, "http2_keep_alive_timeout")?;
+        let access_log_format = match config_int::<String>(dict, "access_log_format")?.as_deref() {
+            Some("text") => AccessLogFormat::Text,
+            Some("uvicorn") => AccessLogFormat::Uvicorn,
+            Some("json") => AccessLogFormat::Json,
+            Some(_) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "ACCESS_LOG_FORMAT must be text, uvicorn or json",
+                ));
+            }
+            None if config_bool(dict, "access_log_json", false)? => AccessLogFormat::Json,
+            None => AccessLogFormat::Text,
+        };
 
         Ok(Self {
             allowed_hosts: config_strings(dict, "allowed_hosts", vec!["*".to_string()])?,
             trusted_proxies: config_strings(dict, "trusted_proxies", Vec::new())?,
             trust_proxy_headers: config_bool(dict, "trust_proxy_headers", false)?,
             debug: config_bool(dict, "debug", false)?,
-            access_log_json: config_bool(dict, "access_log_json", false)?,
+            access_log_format,
             security_headers: config_bool(dict, "security_headers", true)?,
             hsts_seconds: config_int::<u64>(dict, "hsts_seconds")?.unwrap_or(0),
             hsts_include_subdomains: config_bool(dict, "hsts_include_subdomains", false)?,
@@ -608,6 +633,7 @@ impl AppCore {
                         .collect(),
                     is_async: route.spec.is_async,
                     completes_async_response: route.spec.completes_async_response,
+                    cancel_on_drop: route.spec.cancel_on_drop,
                     status_code: route.spec.status_code,
                     needs_request: route.spec.needs_request,
                     has_body: route.spec.has_body,
@@ -1068,6 +1094,7 @@ async fn handle_request(
             Instant::now(),
             request.method().clone(),
             request.uri().path().to_owned(),
+            request.version(),
         )
     });
 
@@ -1075,18 +1102,28 @@ async fn handle_request(
     let status = built.status;
     let response = built.into_hyper(is_head, &state.security_headers);
 
-    if let Some((started, method, path)) = log {
+    if let Some((started, method, path, version)) = log {
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        if state.config.access_log_json {
-            eprintln!(
-                "{{\"method\":\"{}\",\"path\":\"{}\",\"status\":{},\"duration_ms\":{:.2}}}",
-                method,
-                escape_log(&path),
-                status.as_u16(),
-                elapsed
-            );
-        } else {
-            eprintln!("{} {} {} {:.2}ms", method, path, status.as_u16(), elapsed);
+        match state.config.access_log_format {
+            AccessLogFormat::Text => {
+                eprintln!("{} {} {} {:.2}ms", method, path, status.as_u16(), elapsed);
+            }
+            AccessLogFormat::Uvicorn => {
+                let reason = status.canonical_reason().unwrap_or("");
+                eprintln!(
+                    "INFO:     {client} - \"{method} {path} {version:?}\" {} {reason} {elapsed:.2}ms",
+                    status.as_u16()
+                );
+            }
+            AccessLogFormat::Json => {
+                eprintln!(
+                    "{{\"method\":\"{}\",\"path\":\"{}\",\"status\":{},\"duration_ms\":{:.2}}}",
+                    method,
+                    escape_log(&path),
+                    status.as_u16(),
+                    elapsed
+                );
+            }
         }
     }
     response
@@ -1145,6 +1182,27 @@ async fn route_request(
         match policy.authenticate(&parts.headers) {
             Some(claims) => Some(claims),
             None => {
+                let missing = parts
+                    .headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split_once(' '))
+                    .is_none_or(|(scheme, _)| !scheme.eq_ignore_ascii_case("Bearer"));
+                let custom_error = if missing {
+                    policy.missing_error()
+                } else {
+                    policy.invalid_error()
+                };
+                if let Some(message) = custom_error {
+                    let body = serde_json::to_vec(&serde_json::json!({"error": message}))
+                        .unwrap_or_else(|_| b"{\"error\":\"unauthorized\"}".to_vec());
+                    return BuiltResponse::json(
+                        StatusCode::UNAUTHORIZED,
+                        Bytes::from(body),
+                        Vec::new(),
+                    )
+                    .with_header("www-authenticate", "Bearer".to_owned());
+                }
                 return BuiltResponse::static_json(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY)
                     .with_header("www-authenticate", "Bearer".to_owned());
             }
@@ -1620,6 +1678,25 @@ async fn dispatch_async(
     };
 
     let route = &state.routes[route_index];
+    if route.spec.cancel_on_drop {
+        let response = Python::attach(|py| {
+            let awaitable = call_handler(py, route, &request, None)?;
+            event_loop
+                .future(awaitable.into_bound(py), true)
+                .map_err(CallError::Python)
+        });
+        let result = match response {
+            Ok(future) => future.await,
+            Err(CallError::Validation(failure)) => return validation_response(failure),
+            Err(CallError::Python(error)) => Err(error),
+        };
+        return match result {
+            Ok(value) => Python::attach(|py| {
+                serialize_result(py, value, route.spec.status_code, Some(event_loop))
+            }),
+            Err(error) => handle_python_error(state, error, &request).await,
+        };
+    }
     if event_loop.task_result_preserves_cancellation
         && route.spec.completes_async_response
         && (route.spec.params.is_empty()
@@ -2028,7 +2105,8 @@ async fn handle_python_error(
                     )
                 }
             };
-            let future = match Python::attach(|py| event_loop.future(value.bind(py).clone())) {
+            let future = match Python::attach(|py| event_loop.future(value.bind(py).clone(), false))
+            {
                 Ok(future) => future,
                 Err(handler_error) => {
                     Python::attach(|py| handler_error.print(py));
@@ -2248,6 +2326,7 @@ fn build_python_stream(
     let (sender, receiver) = mpsc::channel(8);
 
     if value.hasattr("__aiter__")? {
+        let cancel_on_disconnect = value.hasattr("__alphaapi_cancel_on_disconnect__")?;
         let iterator = value.call_method0("__aiter__")?.unbind();
         let event_loop = event_loop.ok_or_else(|| {
             PyRuntimeError::new_err("async streaming requires the asyncio bridge")
@@ -2283,18 +2362,27 @@ fn build_python_stream(
                     }
                 };
 
-                let future =
-                    match Python::attach(|py| event_loop.future(awaitable.bind(py).clone())) {
-                        Ok(future) => future,
-                        Err(error) => {
-                            let _ = sender
-                                .send(Err(std::io::Error::other(error.to_string())))
-                                .await;
-                            break;
-                        }
-                    };
+                let future = match Python::attach(|py| {
+                    event_loop.future(awaitable.bind(py).clone(), cancel_on_disconnect)
+                }) {
+                    Ok(future) => future,
+                    Err(error) => {
+                        let _ = sender
+                            .send(Err(std::io::Error::other(error.to_string())))
+                            .await;
+                        break;
+                    }
+                };
 
-                match future.await {
+                let result = if cancel_on_disconnect {
+                    tokio::select! {
+                        result = future => result,
+                        _ = sender.closed() => break,
+                    }
+                } else {
+                    future.await
+                };
+                match result {
                     Ok(item) => {
                         let bytes = Python::attach(|py| stream_item_bytes(py, item.bind(py)));
                         match bytes {
@@ -2320,6 +2408,19 @@ fn build_python_stream(
                                 .await;
                         }
                         break;
+                    }
+                }
+            }
+            if cancel_on_disconnect {
+                let close = Python::attach(|py| {
+                    iterator
+                        .bind(py)
+                        .call_method0("aclose")
+                        .and_then(|awaitable| event_loop.future(awaitable, false))
+                });
+                if let Ok(close) = close {
+                    if let Err(error) = close.await {
+                        Python::attach(|py| error.print(py));
                     }
                 }
             }

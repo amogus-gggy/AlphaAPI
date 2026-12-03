@@ -22,10 +22,22 @@ def jwt_required(
     secret: str | bytes,
     issuer: str | None = None,
     audience: str | None = None,
+    missing_error: str | None = None,
+    invalid_error: str | None = None,
 ) -> Callable[[_View], _View]:
-    """Require a valid HS256 bearer token on routes that use the decorated view."""
+    """Require a valid HS256 bearer token on routes that use the decorated view.
+
+    Optional error messages customize the JSON ``error`` body returned for a
+    missing bearer token or a present but invalid token.
+    """
     key = secret.encode("utf-8") if isinstance(secret, str) else secret
-    policy = JwtPolicy(key, issuer=issuer, audience=audience)
+    policy = JwtPolicy(
+        key,
+        issuer=issuer,
+        audience=audience,
+        missing_error=missing_error,
+        invalid_error=invalid_error,
+    )
 
     def decorate(view: _View) -> _View:
         view.__alphaapi_jwt__ = policy  # type: ignore[attr-defined]

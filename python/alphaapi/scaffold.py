@@ -1,6 +1,7 @@
 """Project and app scaffolding used by ``alphaapi startproject/startapp``."""
 from __future__ import annotations
 
+import keyword
 import re
 import secrets
 from pathlib import Path
@@ -13,7 +14,7 @@ class ScaffoldError(Exception):
 
 
 def _validate_name(name: str) -> None:
-    if not _IDENTIFIER.match(name):
+    if not _IDENTIFIER.fullmatch(name) or keyword.iskeyword(name):
         raise ScaffoldError(
             f"invalid name {name!r}: use a Python identifier "
             "(letters, digits and underscores, not starting with a digit)"
@@ -44,12 +45,10 @@ PROJECT_MANAGE = '''#!/usr/bin/env python
 """Manage the {name} AlphaAPI project."""
 from __future__ import annotations
 
-import sys
-
-from alphaapi.cli import main
+from alphaapi.cli import manage
 
 if __name__ == "__main__":
-    main(["runserver", "{name}.app:app", *sys.argv[1:]])
+    manage("{name}.app:app")
 '''
 
 PROJECT_APP = '''"""Application entry point."""
@@ -57,7 +56,12 @@ from __future__ import annotations
 
 from alphaapi import Application
 
-app = Application(settings_module=f"{__package__}.settings")
+
+def create_app() -> Application:
+    return Application(settings_module=f"{__package__}.settings")
+
+
+app = create_app()
 '''
 
 PROJECT_SETTINGS = '''"""Settings for the {name} project."""

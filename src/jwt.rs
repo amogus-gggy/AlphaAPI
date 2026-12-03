@@ -18,13 +18,21 @@ struct Policy {
     mac: Hmac<Sha256>,
     issuer: Option<String>,
     audience: Option<String>,
+    missing_error: Option<String>,
+    invalid_error: Option<String>,
 }
 
 #[pymethods]
 impl JwtPolicy {
     #[new]
-    #[pyo3(signature = (secret, *, issuer = None, audience = None))]
-    fn new(secret: &[u8], issuer: Option<String>, audience: Option<String>) -> PyResult<Self> {
+    #[pyo3(signature = (secret, *, issuer = None, audience = None, missing_error = None, invalid_error = None))]
+    fn new(
+        secret: &[u8],
+        issuer: Option<String>,
+        audience: Option<String>,
+        missing_error: Option<String>,
+        invalid_error: Option<String>,
+    ) -> PyResult<Self> {
         if secret.is_empty() {
             return Err(PyValueError::new_err("JWT secret must not be empty"));
         }
@@ -34,11 +42,21 @@ impl JwtPolicy {
             mac,
             issuer,
             audience,
+            missing_error,
+            invalid_error,
         })))
     }
 }
 
 impl JwtPolicy {
+    pub fn missing_error(&self) -> Option<&str> {
+        self.0.missing_error.as_deref()
+    }
+
+    pub fn invalid_error(&self) -> Option<&str> {
+        self.0.invalid_error.as_deref()
+    }
+
     pub fn authenticate(&self, headers: &HeaderMap) -> Option<Claims> {
         let mut values = headers.get_all(AUTHORIZATION).iter();
         let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
