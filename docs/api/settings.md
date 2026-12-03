@@ -48,9 +48,13 @@ settings.configure(DEBUG=True, TITLE="Scratch")
 | `MAX_BODY_SIZE` | `16 MiB` |
 | `MAX_UPLOAD_SIZE` | `16 MiB` |
 | `ACCESS_LOG` | `False` |
+| `ACCESS_LOG_FORMAT` | `None` |
 | `ACCESS_LOG_JSON` | `False` |
 | `TITLE` | `"AlphaAPI"` |
 | `VERSION` | `"0.3.1b"` |
+
+`ACCESS_LOG_FORMAT` accepts `"text"`, `"uvicorn"`, or `"json"`. With the
+default `None`, AlphaAPI uses text unless `ACCESS_LOG_JSON` is enabled.
 
 ### Proxy and security
 
@@ -84,8 +88,10 @@ blocking sync views to Tokio's blocking pool.
 
 ### Python event loop
 
-Async views, async exception handlers, async streaming, and lifecycle hooks
-share the application loop selected by `EVENT_LOOP`.
+In the default server mode, async views, async exception handlers, async
+streaming, and lifecycle hooks share the application loop selected by
+`EVENT_LOOP`. With [Python workers](../tutorials/deployment.md#python-workers)
+enabled, views and hooks run on each worker's own standard-library asyncio loop.
 
 | Value | Behavior |
 | --- | --- |

@@ -57,7 +57,7 @@ source links, and docstrings stay in sync with the codebase.
 -   **[Apps](apps.md)** — `AppConfig`, `AppRegistry`, and `INSTALLED_APPS`.
 
 -   **[Low-level core](core.md)** — the Rust-backed `Request`, `Response`, and
-    `AppCore` types.
+    `AppCore` types, plus the in-process [cache](core.md#cache).
 
 </div>
 
@@ -69,6 +69,7 @@ Most public names are re-exported from `alphaapi`:
 from alphaapi import (
     Application,
     AppConfig,
+    Cache,
     Client,
     CorsMiddleware,
     CsrfMiddleware,

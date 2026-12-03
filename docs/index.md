@@ -107,6 +107,8 @@ curl http://127.0.0.1:8000/items/42/?q=hello
 | HTTP server | Rust + hyper, HTTP/1.1 and cleartext HTTP/2 |
 | Routing | Rust hash maps for exact paths and HTTP methods, plus `matchit` for Django path converters |
 | Views | Sync and async functions and classes |
+| [Python workers](tutorials/deployment.md#python-workers) | Optional same-process workers with separate GILs on CPython 3.12+ |
+| [Cache](api/core.md#cache) | Rust-backed in-process cache with per-entry TTL |
 | Typed binding | Query, header, path, and JSON body parameters with validation |
 | JSON | Rust serializer for dicts, lists, and built-in types |
 | Streaming | Incremental responses, SSE, and ranged file responses |

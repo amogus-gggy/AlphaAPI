@@ -31,13 +31,15 @@ From a generated project, use `python manage.py runserver`,
 alphaapi runserver project.app:app
 alphaapi runserver project.app:app --host 0.0.0.0 --port 8000
 alphaapi runserver project.app:app --workers 4
+alphaapi runserver project.app:app --workers 1 --python-workers 2
 alphaapi runserver project.app:app --loop rsloop
 alphaapi runserver project.app:app --reload
 alphaapi runserver project.app:app --settings project.settings
 ```
 
-When `--max-body-size`, `--access-log`, or `--loop` is omitted, the application
-uses its `MAX_BODY_SIZE`, `ACCESS_LOG`, or `EVENT_LOOP` setting.
+By default the server uses `MAX_BODY_SIZE`, `ACCESS_LOG`,
+`ACCESS_LOG_FORMAT`, and `EVENT_LOOP` from the application settings. Their
+corresponding CLI options override them for one run.
 
 | Option | Meaning |
 | --- | --- |

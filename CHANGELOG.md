@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Added in-process Python workers with separate GILs on CPython 3.12 and later. Set `--python-workers` independently of the Rust HTTP worker count.
+- Added a bounded Rust-backed cache with per-entry TTL, expiration, and explicit invalidation.
+- Added configurable request access log formats and a CLI flag to disable logging for one run.
+- Updated generated projects and examples to support Django-style `manage.py` commands.
+- Added per-route customization for missing and invalid JWT error messages.
+
+## 0.3.1b
+
+- JWT authentication accepts any non-empty HS256 secret.
+
 ## 0.3.0b
 
 Changes since `0.2.0b`.
