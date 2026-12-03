@@ -2,9 +2,7 @@
 """Manage the tasks AlphaAPI project."""
 from __future__ import annotations
 
-import sys
-
-from alphaapi.cli import main
+from alphaapi.cli import manage
 
 if __name__ == "__main__":
-    main(["runserver", "tasks.app:app", *sys.argv[1:]])
+    manage("tasks.app:app")

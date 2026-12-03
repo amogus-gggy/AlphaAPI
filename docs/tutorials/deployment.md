@@ -286,18 +286,22 @@ The reverse proxy should enforce a compatible limit as well.
 ## Access logs
 
 ```bash
-python manage.py --access-log --port 8000
+python manage.py runserver --access-log --access-log-format uvicorn --port 8000
 ```
 
 or:
 
 ```python
 ACCESS_LOG = True
-ACCESS_LOG_JSON = True
+ACCESS_LOG_FORMAT = "uvicorn"
 ```
 
-Each request emits a line containing the method, path, status, and duration.
-JSON logs are one object per line and are easier to ship to an aggregator.
+Access logging is off by default. Use `--no-access-log` to disable it for a run
+when enabled in project settings. The `text` format logs method, path, status,
+and time to response headers. The `uvicorn` format also includes the peer IP,
+HTTP version, and status reason. The `json` format emits one object per line.
+Query strings are omitted in all formats. Existing `ACCESS_LOG_JSON = True`
+settings still select JSON when `ACCESS_LOG_FORMAT` is unset.
 
 ## Metrics
 

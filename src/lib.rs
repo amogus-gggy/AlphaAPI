@@ -1,4 +1,5 @@
 mod app;
+mod cache;
 mod jwt;
 mod request;
 mod response;
@@ -23,6 +24,7 @@ fn dumps(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<app::AppCore>()?;
+    module.add_class::<cache::Cache>()?;
     module.add_class::<jwt::JwtPolicy>()?;
     module.add_class::<request::Request>()?;
     module.add_class::<response::Response>()?;

@@ -46,7 +46,7 @@ python -m pip install -e .
 ```bash
 alphaapi startproject mysite
 cd mysite
-python manage.py --port 8000
+python manage.py runserver --port 8000
 ```
 
 The generated layout looks like this:
@@ -56,7 +56,7 @@ mysite/
 ├── manage.py
 └── mysite/
     ├── __init__.py
-    ├── app.py          # Application(...)
+    ├── app.py          # create_app() and the server entry point
     ├── settings.py
     ├── urls.py
     └── views.py
@@ -78,7 +78,7 @@ async def index(request):
 Then run the server again:
 
 ```bash
-python manage.py --port 8000
+python manage.py runserver --port 8000
 ```
 
 ```bash
@@ -284,6 +284,18 @@ Rust core. At request time the Rust server:
 
 By default, sync views without middleware run inline on the HTTP worker.
 Async views and middleware use the dedicated [application event loop](api/settings.md#python-event-loop).
+
+## Project management
+
+New projects keep the entry point, settings, URLconf, and starter views in the
+project package beside `manage.py`. Run these commands from the project root.
+
+```bash
+python manage.py runserver
+python manage.py check
+python manage.py routes
+python manage.py startapp blog
+```
 
 ## Next steps
 

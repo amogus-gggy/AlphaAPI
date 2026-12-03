@@ -589,12 +589,15 @@ class Application:
         workers: int | None = None,
         max_body_size: int | None = None,
         access_log: bool | None = None,
+        access_log_format: str | None = None,
         event_loop: str | None = None,
     ) -> None:
         """Start the Rust server and block until shutdown.
 
         Pass ``event_loop`` to override the application's ``EVENT_LOOP`` setting.
         Supported values are ``asyncio``, ``rsloop``, ``uvloop``, and ``auto``.
+        Use ``access_log`` and ``access_log_format`` to override request logging
+        settings. Supported formats are ``text``, ``uvicorn``, and ``json``.
         """
         self._ensure_registered()
         self._ensure_exception_handlers()
@@ -603,6 +606,8 @@ class Application:
             max_body_size = int(self.settings.MAX_BODY_SIZE)
         if access_log is None:
             access_log = bool(self.settings.ACCESS_LOG)
+        if access_log_format is None:
+            access_log_format = self.settings.ACCESS_LOG_FORMAT
 
         config = {
             "allowed_hosts": [str(item) for item in self.settings.ALLOWED_HOSTS],
@@ -610,6 +615,7 @@ class Application:
             "trust_proxy_headers": bool(self.settings.TRUST_PROXY_HEADERS),
             "debug": bool(self.settings.DEBUG),
             "access_log_json": bool(self.settings.ACCESS_LOG_JSON),
+            "access_log_format": access_log_format,
             "security_headers": bool(self.settings.SECURITY_HEADERS),
             "hsts_seconds": int(self.settings.SECURE_HSTS_SECONDS or 0),
             "hsts_include_subdomains": bool(

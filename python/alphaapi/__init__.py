@@ -6,7 +6,7 @@ an async-first execution model and a Rust HTTP core.  It intentionally ships
 **no ORM** and no database layer.
 """
 
-from ._core import Request, Response
+from ._core import Cache, Request, Response
 from .app import Application, import_string
 from .apps import AppConfig, AppRegistry, apps
 from .auth import (
@@ -85,6 +85,7 @@ from .views import RedirectView, View
 __version__ = _package_version()
 
 __all__ = [
+    "Cache",
     # application / configuration
     "Application",
     "AppConfig",

@@ -118,3 +118,15 @@ def test_access_log_text_and_json(capfd, settings_override):
     assert '"method":"GET"' in captured.err
     assert '"path":"/plain/"' in captured.err
     assert '"status":200' in captured.err
+
+    settings_override(ACCESS_LOG=True, ACCESS_LOG_FORMAT="uvicorn")
+    with Client(app) as client:
+        client.get("/plain/?token=hidden")
+    captured = capfd.readouterr()
+    assert 'INFO:     127.0.0.1 - "GET /plain/ HTTP/1.1" 200 OK' in captured.err
+    assert "token=hidden" not in captured.err
+
+    settings_override(ACCESS_LOG=False)
+    with Client(app) as client:
+        client.get("/plain/")
+    assert "GET /plain/" not in capfd.readouterr().err

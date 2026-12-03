@@ -91,6 +91,26 @@ Use `ALPHAAPI_TRANSPORT=tokio` on Linux to require Tokio. See the
 [event-loop settings](docs/api/settings.md#python-event-loop) and the
 [transport modes](docs/tutorials/deployment.md#http-transport) for details.
 
+## In-process caching
+
+Use the Rust-backed `Cache` for in-process application data. Create one
+instance per store and reuse it across requests.
+
+```python
+from alphaapi import Cache
+
+cache = Cache(max_entries=1024, default_ttl=60)
+stored = cache.set("catalog", b'["books", "music"]', ttl=30)
+payload = cache.get("catalog")
+```
+
+TTL is in seconds. A missing or expired key returns `None`. Omitting the TTL
+uses the instance default, and a cache with no default keeps entries until
+deleted. A TTL of zero removes the key immediately. At capacity, `set` reclaims
+expired entries and returns `False` if every slot is still occupied. Use
+`delete`, `clear`, or `prune` for explicit cleanup. Rust owns the byte values
+and uses a hash map for average O(1) key lookup.
+
 ## Documentation
 
 - [Build a task API](docs/tutorials/task-api.md) or a [blog](docs/tutorials/blog.md).

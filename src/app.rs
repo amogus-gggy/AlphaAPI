@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as _, Frame, Incoming};
@@ -257,13 +257,20 @@ struct RouteDef {
 
 type RouteMethods = HashMap<Method, usize>;
 
+#[derive(Clone, Copy)]
+enum AccessLogFormat {
+    Text,
+    Uvicorn,
+    Json,
+}
+
 #[derive(Clone)]
 struct ServerConfig {
     allowed_hosts: Vec<String>,
     trusted_proxies: Vec<String>,
     trust_proxy_headers: bool,
     debug: bool,
-    access_log_json: bool,
+    access_log_format: AccessLogFormat,
     security_headers: bool,
     hsts_seconds: u64,
     hsts_include_subdomains: bool,
@@ -286,7 +293,7 @@ impl Default for ServerConfig {
             trusted_proxies: Vec::new(),
             trust_proxy_headers: false,
             debug: false,
-            access_log_json: false,
+            access_log_format: AccessLogFormat::Text,
             security_headers: true,
             hsts_seconds: 0,
             hsts_include_subdomains: false,
@@ -347,13 +354,25 @@ impl ServerConfig {
         let timeout: Option<f64> = config_int(dict, "request_timeout")?;
         let keep_alive_interval: Option<f64> = config_int(dict, "http2_keep_alive_interval")?;
         let keep_alive_timeout: Option<f64> = config_int(dict, "http2_keep_alive_timeout")?;
+        let access_log_format = match config_int::<String>(dict, "access_log_format")?.as_deref() {
+            Some("text") => AccessLogFormat::Text,
+            Some("uvicorn") => AccessLogFormat::Uvicorn,
+            Some("json") => AccessLogFormat::Json,
+            Some(_) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "ACCESS_LOG_FORMAT must be text, uvicorn or json",
+                ));
+            }
+            None if config_bool(dict, "access_log_json", false)? => AccessLogFormat::Json,
+            None => AccessLogFormat::Text,
+        };
 
         Ok(Self {
             allowed_hosts: config_strings(dict, "allowed_hosts", vec!["*".to_string()])?,
             trusted_proxies: config_strings(dict, "trusted_proxies", Vec::new())?,
             trust_proxy_headers: config_bool(dict, "trust_proxy_headers", false)?,
             debug: config_bool(dict, "debug", false)?,
-            access_log_json: config_bool(dict, "access_log_json", false)?,
+            access_log_format,
             security_headers: config_bool(dict, "security_headers", true)?,
             hsts_seconds: config_int::<u64>(dict, "hsts_seconds")?.unwrap_or(0),
             hsts_include_subdomains: config_bool(dict, "hsts_include_subdomains", false)?,
@@ -1068,6 +1087,7 @@ async fn handle_request(
             Instant::now(),
             request.method().clone(),
             request.uri().path().to_owned(),
+            request.version(),
         )
     });
 
@@ -1075,18 +1095,28 @@ async fn handle_request(
     let status = built.status;
     let response = built.into_hyper(is_head, &state.security_headers);
 
-    if let Some((started, method, path)) = log {
+    if let Some((started, method, path, version)) = log {
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        if state.config.access_log_json {
-            eprintln!(
-                "{{\"method\":\"{}\",\"path\":\"{}\",\"status\":{},\"duration_ms\":{:.2}}}",
-                method,
-                escape_log(&path),
-                status.as_u16(),
-                elapsed
-            );
-        } else {
-            eprintln!("{} {} {} {:.2}ms", method, path, status.as_u16(), elapsed);
+        match state.config.access_log_format {
+            AccessLogFormat::Text => {
+                eprintln!("{} {} {} {:.2}ms", method, path, status.as_u16(), elapsed);
+            }
+            AccessLogFormat::Uvicorn => {
+                let reason = status.canonical_reason().unwrap_or("");
+                eprintln!(
+                    "INFO:     {client} - \"{method} {path} {version:?}\" {} {reason} {elapsed:.2}ms",
+                    status.as_u16()
+                );
+            }
+            AccessLogFormat::Json => {
+                eprintln!(
+                    "{{\"method\":\"{}\",\"path\":\"{}\",\"status\":{},\"duration_ms\":{:.2}}}",
+                    method,
+                    escape_log(&path),
+                    status.as_u16(),
+                    elapsed
+                );
+            }
         }
     }
     response
@@ -1145,6 +1175,27 @@ async fn route_request(
         match policy.authenticate(&parts.headers) {
             Some(claims) => Some(claims),
             None => {
+                let missing = parts
+                    .headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split_once(' '))
+                    .is_none_or(|(scheme, _)| !scheme.eq_ignore_ascii_case("Bearer"));
+                let custom_error = if missing {
+                    policy.missing_error()
+                } else {
+                    policy.invalid_error()
+                };
+                if let Some(message) = custom_error {
+                    let body = serde_json::to_vec(&serde_json::json!({"error": message}))
+                        .unwrap_or_else(|_| b"{\"error\":\"unauthorized\"}".to_vec());
+                    return BuiltResponse::json(
+                        StatusCode::UNAUTHORIZED,
+                        Bytes::from(body),
+                        Vec::new(),
+                    )
+                    .with_header("www-authenticate", "Bearer".to_owned());
+                }
                 return BuiltResponse::static_json(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY)
                     .with_header("www-authenticate", "Bearer".to_owned());
             }

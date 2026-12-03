@@ -63,8 +63,10 @@ def _command(args: argparse.Namespace) -> list[str]:
         command += ["--max-body-size", str(args.max_body_size)]
     if args.workers:
         command += ["--workers", str(args.workers)]
-    if args.access_log:
-        command.append("--access-log")
+    if args.access_log is not None:
+        command.append("--access-log" if args.access_log else "--no-access-log")
+    if args.access_log_format is not None:
+        command += ["--access-log-format", args.access_log_format]
     if args.loop is not None:
         command += ["--loop", args.loop]
     if args.settings:
@@ -109,7 +111,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("app", help="application import path, e.g. project.app:app")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None, help="Rust HTTP runtime worker count")
     parser.add_argument(
         "--loop",
         choices=("asyncio", "auto", "uvloop", "rsloop"),
@@ -118,7 +120,8 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     # ``None`` means "use the settings module value" rather than overriding it
     # with argparse's default.
     parser.add_argument("--max-body-size", type=int, default=None)
-    parser.add_argument("--access-log", action="store_true", default=None)
+    parser.add_argument("--access-log", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--access-log-format", choices=("text", "uvicorn", "json"))
     parser.add_argument("--reload", action="store_true")
     parser.add_argument(
         "--settings",
@@ -181,6 +184,19 @@ def _startapp(args: argparse.Namespace) -> None:
     print("Next steps:")
     print(f'  add "{args.name}.apps.{_camel_case(args.name)}Config" to INSTALLED_APPS')
     print(f'  add path("{args.name}/", include("{args.name}.urls")) to your URLconf')
+
+
+def manage(app: str, argv: list[str] | None = None) -> None:
+    """Run management commands for a project with a fixed application target."""
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in {"startapp", "startproject"}:
+        main(args)
+    elif args and args[0] in {"runserver", "run", "check", "routes"}:
+        main([args[0], app, *args[1:]])
+    elif args in (["--help"], ["-h"]):
+        main(args)
+    else:
+        main(["runserver", app, *args])
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -252,7 +268,11 @@ def main(argv: list[str] | None = None) -> None:
             _run_with_reload(args)
             return
         app = load_app(args.app)
-        loop_override = {"event_loop": args.loop} if args.loop is not None else {}
+        overrides = {}
+        if args.loop is not None:
+            overrides["event_loop"] = args.loop
+        if args.access_log_format is not None:
+            overrides["access_log_format"] = args.access_log_format
         try:
             app.run(
                 host=args.host,
@@ -260,7 +280,7 @@ def main(argv: list[str] | None = None) -> None:
                 workers=args.workers,
                 max_body_size=args.max_body_size,
                 access_log=args.access_log,
-                **loop_override,
+                **overrides,
             )
         except KeyboardInterrupt:
             pass

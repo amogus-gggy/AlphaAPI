@@ -21,6 +21,10 @@ alphaapi startapp blog /tmp/mysite
 `settings.py`, `urls.py`, and `views.py`. `startapp` creates `apps.py`,
 `urls.py`, `views.py`, and `__init__.py`.
 
+From a generated project, use `python manage.py runserver`,
+`python manage.py check`, `python manage.py routes`, or
+`python manage.py startapp blog`.
+
 ## Run the server
 
 ```bash
@@ -42,7 +46,8 @@ uses its `MAX_BODY_SIZE`, `ACCESS_LOG`, or `EVENT_LOOP` setting.
 | `--workers` | HTTP worker count. Defaults to half the available logical CPUs, rounded up, with a minimum of one. io_uring requires one worker. |
 | `--loop` | Python event-loop backend (`asyncio`, `rsloop`, `uvloop`, or `auto`). See [`EVENT_LOOP`](settings.md#python-event-loop). |
 | `--max-body-size` | Maximum request body size in bytes |
-| `--access-log` | Enable access logging |
+| `--access-log` / `--no-access-log` | Enable or disable request access logging |
+| `--access-log-format` | Choose `text`, `uvicorn`, or `json` |
 | `--reload` | Restart when `.py` or `.toml` files change |
 | `--settings` | Settings module, e.g. `project.settings` |
 
