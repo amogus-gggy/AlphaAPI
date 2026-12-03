@@ -33,10 +33,8 @@ impl JwtPolicy {
         missing_error: Option<String>,
         invalid_error: Option<String>,
     ) -> PyResult<Self> {
-        if secret.len() < 16 {
-            return Err(PyValueError::new_err(
-                "JWT secret must be at least 16 bytes for HS256",
-            ));
+        if secret.is_empty() {
+            return Err(PyValueError::new_err("JWT secret must not be empty"));
         }
         let mac =
             Hmac::new_from_slice(secret).map_err(|_| PyValueError::new_err("invalid HS256 key"))?;
