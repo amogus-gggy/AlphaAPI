@@ -37,6 +37,7 @@ pub struct RouteSpec {
     pub params: Vec<ParamSpec>,
     pub is_async: bool,
     pub completes_async_response: bool,
+    pub cancel_on_drop: bool,
     pub status_code: u16,
     pub needs_request: bool,
     pub has_body: bool,
@@ -158,6 +159,7 @@ impl RouteSpec {
             is_async,
             completes_async_response: is_async
                 && req_bool(spec, "completes_async_response", false)?,
+            cancel_on_drop: req_bool(spec, "cancel_on_drop", false)?,
             status_code,
             needs_request,
             has_body,

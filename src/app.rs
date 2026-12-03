@@ -97,7 +97,11 @@ impl PyLoop {
         }))
     }
 
-    fn future<'py>(&self, awaitable: Bound<'py, PyAny>) -> PyResult<pyaio::CallFuture<Py<PyAny>>> {
+    fn future<'py>(
+        &self,
+        awaitable: Bound<'py, PyAny>,
+        cancel_on_drop: bool,
+    ) -> PyResult<pyaio::CallFuture<Py<PyAny>>> {
         let py = awaitable.py();
         let context = py
             .import("contextvars")?
@@ -105,19 +109,21 @@ impl PyLoop {
             .unbind();
         let ensure_future = self.ensure_future.clone_ref(py);
         let awaitable = awaitable.unbind();
-        Ok(self
-            .bridge()?
-            .call(
-                move |py| {
-                    // Keep asyncio's awaitable handling and the loop's task factory.
-                    context.bind(py).call_method1(
-                        pyo3::intern!(py, "run"),
-                        (ensure_future.bind(py), awaitable.bind(py)),
-                    )
-                },
-                |value| Ok(value.unbind()),
-            )
-            .detached())
+        let future = self.bridge()?.call(
+            move |py| {
+                // Keep asyncio's awaitable handling and the loop's task factory.
+                context.bind(py).call_method1(
+                    pyo3::intern!(py, "run"),
+                    (ensure_future.bind(py), awaitable.bind(py)),
+                )
+            },
+            |value| Ok(value.unbind()),
+        );
+        Ok(if cancel_on_drop {
+            future
+        } else {
+            future.detached()
+        })
     }
 
     fn bridge(&self) -> PyResult<&Arc<pyaio::Bridge>> {
@@ -627,6 +633,7 @@ impl AppCore {
                         .collect(),
                     is_async: route.spec.is_async,
                     completes_async_response: route.spec.completes_async_response,
+                    cancel_on_drop: route.spec.cancel_on_drop,
                     status_code: route.spec.status_code,
                     needs_request: route.spec.needs_request,
                     has_body: route.spec.has_body,
@@ -1671,6 +1678,25 @@ async fn dispatch_async(
     };
 
     let route = &state.routes[route_index];
+    if route.spec.cancel_on_drop {
+        let response = Python::attach(|py| {
+            let awaitable = call_handler(py, route, &request, None)?;
+            event_loop
+                .future(awaitable.into_bound(py), true)
+                .map_err(CallError::Python)
+        });
+        let result = match response {
+            Ok(future) => future.await,
+            Err(CallError::Validation(failure)) => return validation_response(failure),
+            Err(CallError::Python(error)) => Err(error),
+        };
+        return match result {
+            Ok(value) => Python::attach(|py| {
+                serialize_result(py, value, route.spec.status_code, Some(event_loop))
+            }),
+            Err(error) => handle_python_error(state, error, &request).await,
+        };
+    }
     if event_loop.task_result_preserves_cancellation
         && route.spec.completes_async_response
         && (route.spec.params.is_empty()
@@ -2079,7 +2105,8 @@ async fn handle_python_error(
                     )
                 }
             };
-            let future = match Python::attach(|py| event_loop.future(value.bind(py).clone())) {
+            let future = match Python::attach(|py| event_loop.future(value.bind(py).clone(), false))
+            {
                 Ok(future) => future,
                 Err(handler_error) => {
                     Python::attach(|py| handler_error.print(py));
@@ -2299,6 +2326,7 @@ fn build_python_stream(
     let (sender, receiver) = mpsc::channel(8);
 
     if value.hasattr("__aiter__")? {
+        let cancel_on_disconnect = value.hasattr("__alphaapi_cancel_on_disconnect__")?;
         let iterator = value.call_method0("__aiter__")?.unbind();
         let event_loop = event_loop.ok_or_else(|| {
             PyRuntimeError::new_err("async streaming requires the asyncio bridge")
@@ -2334,18 +2362,27 @@ fn build_python_stream(
                     }
                 };
 
-                let future =
-                    match Python::attach(|py| event_loop.future(awaitable.bind(py).clone())) {
-                        Ok(future) => future,
-                        Err(error) => {
-                            let _ = sender
-                                .send(Err(std::io::Error::other(error.to_string())))
-                                .await;
-                            break;
-                        }
-                    };
+                let future = match Python::attach(|py| {
+                    event_loop.future(awaitable.bind(py).clone(), cancel_on_disconnect)
+                }) {
+                    Ok(future) => future,
+                    Err(error) => {
+                        let _ = sender
+                            .send(Err(std::io::Error::other(error.to_string())))
+                            .await;
+                        break;
+                    }
+                };
 
-                match future.await {
+                let result = if cancel_on_disconnect {
+                    tokio::select! {
+                        result = future => result,
+                        _ = sender.closed() => break,
+                    }
+                } else {
+                    future.await
+                };
+                match result {
                     Ok(item) => {
                         let bytes = Python::attach(|py| stream_item_bytes(py, item.bind(py)));
                         match bytes {
@@ -2371,6 +2408,19 @@ fn build_python_stream(
                                 .await;
                         }
                         break;
+                    }
+                }
+            }
+            if cancel_on_disconnect {
+                let close = Python::attach(|py| {
+                    iterator
+                        .bind(py)
+                        .call_method0("aclose")
+                        .and_then(|awaitable| event_loop.future(awaitable, false))
+                });
+                if let Ok(close) = close {
+                    if let Err(error) = close.await {
+                        Python::attach(|py| error.print(py));
                     }
                 }
             }

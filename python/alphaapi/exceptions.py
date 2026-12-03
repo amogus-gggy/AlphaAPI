@@ -6,6 +6,13 @@ from collections.abc import Mapping
 from typing import Any
 
 
+class IncompatibilityError(RuntimeError):
+    """Raised when the Python runtime cannot provide a requested feature."""
+
+
+ImcompatabilityError = IncompatibilityError
+
+
 class HTTPException(Exception):
     """Raise to return a specific HTTP error response.
 
@@ -66,6 +73,8 @@ class RequestValidationError(HTTPException):
 
 
 __all__ = [
+    "IncompatibilityError",
+    "ImcompatabilityError",
     "HTTPException",
     "Http404",
     "PermissionDenied",

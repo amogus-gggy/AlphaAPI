@@ -63,6 +63,8 @@ def _command(args: argparse.Namespace) -> list[str]:
         command += ["--max-body-size", str(args.max_body_size)]
     if args.workers:
         command += ["--workers", str(args.workers)]
+    if args.python_workers is not None:
+        command += ["--python-workers", str(args.python_workers)]
     if args.access_log is not None:
         command.append("--access-log" if args.access_log else "--no-access-log")
     if args.access_log_format is not None:
@@ -112,6 +114,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int, default=None, help="Rust HTTP runtime worker count")
+    parser.add_argument("--python-workers", type=int, help="isolated Python workers (CPython 3.12+)")
     parser.add_argument(
         "--loop",
         choices=("asyncio", "auto", "uvloop", "rsloop"),
@@ -268,7 +271,10 @@ def main(argv: list[str] | None = None) -> None:
             _run_with_reload(args)
             return
         app = load_app(args.app)
-        overrides = {}
+        overrides: dict[str, object] = {}
+        if args.python_workers is not None:
+            overrides["python_workers"] = args.python_workers
+            overrides["app_target"] = args.app
         if args.loop is not None:
             overrides["event_loop"] = args.loop
         if args.access_log_format is not None:

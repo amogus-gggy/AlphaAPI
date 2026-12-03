@@ -7,7 +7,7 @@ import sys
 import time
 
 import pytest
-from alphaapi import cli
+from alphaapi import Application, ImcompatabilityError, cli
 from alphaapi.cli import main
 from alphaapi.scaffold import ScaffoldError, startapp, startproject
 
@@ -116,6 +116,14 @@ def test_reload_command_omits_unset_options():
     assert cli._command(selected)[-2:] == ["--loop", "auto"]
     selected = parser.parse_args(["demo.app:app", "--no-access-log", "--access-log-format", "json"])
     assert cli._command(selected)[-3:] == ["--no-access-log", "--access-log-format", "json"]
+    selected = parser.parse_args(["demo.app:app", "--workers", "1", "--python-workers", "2"])
+    assert cli._command(selected)[-4:] == ["--workers", "1", "--python-workers", "2"]
+
+
+def test_worker_request_raises_incompatibility_on_older_python(monkeypatch):
+    monkeypatch.setattr(sys, "version_info", (3, 11))
+    with pytest.raises(ImcompatabilityError, match="CPython 3.12.*Try using multiple processes"):
+        Application().run(python_workers=2, app_target="demo.app:app")
 
 
 def _free_port() -> int:

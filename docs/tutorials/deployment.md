@@ -185,6 +185,38 @@ available logical CPUs, rounded up, with a minimum of one. Prefer async views
 for I/O. Extra Tokio workers can keep the server responsive when sync views
 block on I/O.
 
+### Python workers
+
+On CPython 3.12 or later, opt into isolated Python workers for apps with
+CPU-bound Python views. Set the Python worker count independently of the Rust
+HTTP worker count.
+
+```bash
+alphaapi runserver project.app:app --workers 1 --python-workers 2
+```
+
+Each Python worker imports the application using the same target, owns its own
+GIL and asyncio event loop, and runs the application's startup and shutdown
+hooks. Keep application initialization importable and use startup hooks to
+create resources. Mutable globals, in-memory sessions, and individual
+`Cache` instances are local to each worker. Cache storage and TTL handling
+still run in Rust. Use a shared session store if sessions must be visible
+across workers.
+
+On Windows, CPython 3.12 and 3.13 workers use the asyncio selector loop.
+Earlier CPython versions raise `IncompatibilityError` when worker mode is
+requested. Run multiple processes for CPU parallelism on those versions.
+
+When a request exceeds `REQUEST_TIMEOUT`, the server returns HTTP 504 and
+cancels the worker's async view. A disconnected streaming client cancels
+the pending async read and closes the iterator. Python cancellation is
+cooperative, so synchronous views should bound their own blocking work.
+
+Dependencies imported by the app must support isolated subinterpreters.
+Check native dependencies in this mode before deploying. For programmatic
+startup, pass `python_workers=2` and `app_target="project.app:app"` to
+`Application.run()`.
+
 ### HTTP transport
 
 On Linux, `ALPHAAPI_TRANSPORT` selects the Rust networking backend.

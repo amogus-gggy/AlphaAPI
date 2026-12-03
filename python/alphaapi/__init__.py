@@ -25,6 +25,8 @@ from .exceptions import (
     BadRequest,
     Http404,
     HTTPException,
+    ImcompatabilityError,
+    IncompatibilityError,
     PermissionDenied,
     RequestValidationError,
 )
@@ -175,6 +177,8 @@ __all__ = [
     "PermissionDenied",
     "BadRequest",
     "RequestValidationError",
+    "IncompatibilityError",
+    "ImcompatabilityError",
     # misc
     "import_string",
     "__version__",

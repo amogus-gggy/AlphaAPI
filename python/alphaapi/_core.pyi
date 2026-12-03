@@ -38,6 +38,8 @@ class Response:
 
 def dumps(value: Any) -> bytes: ...
 
+def _run_own_gil_interpreter(source: str) -> None: ...
+
 class JwtPolicy:
     def __init__(
         self,
